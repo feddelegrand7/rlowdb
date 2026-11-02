@@ -159,7 +159,7 @@ db$insert(
 
 ### Transaction
 
-Using the `transaction` method, you can insert a set of records and if an error occurs in the process, a `rollback` will be triggered to restore the initial state of the database. Note that the insertion has to be operated using a function: 
+Using the `transaction` method, you can insert a set of records and if an error occurs in the process, a `rollback` will be triggered to restore the initial state of the database. Nothing is written to the `json` file until the whole transaction succeeds. Note that the insertion has to be operated using a function:
 
 ```{r}
 db$count("users")
@@ -255,7 +255,7 @@ db$get_data()
 
 ### Bulk Inserting
 
-You can insert many records at once using the `buld_insert` method: 
+You can insert many records at once using the `bulk_insert` method:
 
 ```{r}
 db$bulk_insert("users", list(
@@ -263,6 +263,13 @@ db$bulk_insert("users", list(
     list(id = 2, name = "Omar", age = 23),
     list(id = 3, name = "Nabil", age = 41)
 ))
+```
+
+`bulk_insert` also accepts a `data.frame`, each row becoming a record:
+
+```{r}
+db$bulk_insert("cars", head(mtcars[, c("mpg", "cyl", "hp")], 3))
+db$count("cars")
 ```
 
 ### Querying Data
@@ -277,6 +284,63 @@ Query with multiple conditions:
 
 ```{r}
 db$query(collection = "users", condition = "age > 20 & id > 1")
+```
+
+Conditions can reference variables from your environment:
+
+```{r}
+min_age <- 40
+db$query(collection = "users", condition = "age >= min_age")
+```
+
+You can also sort the result (`sort_by`, `decreasing`), keep only the first records (`limit`) and keep only some keys (`select`). Here are the two oldest users, names only:
+
+```{r}
+db$query(
+  collection = "users",
+  sort_by = "age",
+  decreasing = TRUE,
+  limit = 2,
+  select = "name"
+)
+```
+
+### Updating and Deleting with a condition
+
+While `update` and `delete` match a single key/value pair, `update_where` and `delete_where` accept the same conditions as `query`:
+
+```{r}
+db$update_where(collection = "users", condition = "age > 40", new_data = list(senior = TRUE))
+db$query(collection = "users", condition = "senior == TRUE", select = c("name", "age"))
+```
+
+```{r}
+db$delete_where(collection = "users", condition = "age < 25")
+db$count("users")
+```
+
+### Converting to a data.frame
+
+`to_data_frame` turns a collection into a `data.frame`, keys missing from a record are filled with `NA`:
+
+```{r}
+db$to_data_frame("users")
+```
+
+### Distinct values
+
+```{r}
+db$distinct_values(collection = "users", key = "name")
+```
+
+### Renaming and removing keys
+
+```{r}
+db$rename_key(collection = "users", key = "senior", new_key = "is_senior")
+db$list_keys("users")
+
+db$remove_key(collection = "users", key = "is_senior")
+db$list_keys("users")
 ```
 
 ### Filter Data
@@ -301,6 +365,8 @@ db$search("users", "name", "^Ali", ignore.case = FALSE)
 ```{r}
 db$search("users", "name", "alice", ignore.case = TRUE)
 ```
+
+Use `fixed = TRUE` to match the term literally rather than as a regular expression.
 
 ### Listing the collections
 

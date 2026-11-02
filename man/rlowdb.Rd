@@ -93,6 +93,34 @@ unlink("database.json")
 
 
 ## ------------------------------------------------
+## Method `rlowdb$update_where`
+## ------------------------------------------------
+
+db <- rlowdb$new("database.json")
+db$bulk_insert("users", list(
+  list(id = 1, name = "Alice", age = 25),
+  list(id = 2, name = "Bob", age = 32),
+  list(id = 3, name = "Charlie", age = 40)
+))
+db$update_where("users", "age > 30", list(senior = TRUE))
+db$get_data_collection("users")
+unlink("database.json")
+
+## ------------------------------------------------
+## Method `rlowdb$delete_where`
+## ------------------------------------------------
+
+db <- rlowdb$new("database.json")
+db$bulk_insert("users", list(
+  list(id = 1, name = "Alice", age = 25),
+  list(id = 2, name = "Bob", age = 15),
+  list(id = 3, name = "Charlie", age = 12)
+))
+db$delete_where("users", "age < 18")
+db$get_data_collection("users")
+unlink("database.json")
+
+## ------------------------------------------------
 ## Method `rlowdb$query`
 ## ------------------------------------------------
 
@@ -109,6 +137,13 @@ db$query("posts", "views > 100 | id == 1")
 
 # Query all posts (no condition)
 db$query("posts", "")
+
+# Top 2 posts by views, keeping only the title
+db$query("posts", sort_by = "views", decreasing = TRUE, limit = 2, select = "title")
+
+# Reference a variable from the calling environment
+min_views <- 200
+db$query("posts", "views >= min_views")
 
 unlink("database.json")
 
@@ -235,6 +270,9 @@ db$search("users", "name", "Alice", ignore.case = FALSE)
 
 # Case-insensitive search
 db$search("users", "name", "alice", ignore.case = TRUE)
+
+# Literal (non-regex) search
+db$search("users", "name", "A.", fixed = TRUE)
 unlink("database.json")
 
 ## ------------------------------------------------
@@ -248,6 +286,10 @@ db$bulk_insert("users", list(
   list(id = 3, name = "Charlie", age = 40)
 ))
 db$count("users")
+
+# Insert the rows of a data.frame
+db$bulk_insert("cars", head(mtcars[, c("mpg", "cyl")], 3))
+db$get_data_collection("cars")
 unlink("database.json")
 
 ## ------------------------------------------------
@@ -358,6 +400,52 @@ db$set_schema("users", list(
 
 # This will fail validation:
 try(db$insert("users", list(id = "1", name = "")))
+
+## ------------------------------------------------
+## Method `rlowdb$to_data_frame`
+## ------------------------------------------------
+
+db <- rlowdb$new("database.json")
+db$bulk_insert("users", list(
+  list(id = 1, name = "Alice", age = 25),
+  list(id = 2, name = "Bob"),
+  list(id = 3, name = "Charlie", age = 40)
+))
+db$to_data_frame("users")
+unlink("database.json")
+
+## ------------------------------------------------
+## Method `rlowdb$distinct_values`
+## ------------------------------------------------
+
+db <- rlowdb$new("database.json")
+db$bulk_insert("users", list(
+  list(name = "Alice", city = "Algiers"),
+  list(name = "Bob", city = "Hamburg"),
+  list(name = "Charlie", city = "Algiers")
+))
+db$distinct_values("users", "city")
+unlink("database.json")
+
+## ------------------------------------------------
+## Method `rlowdb$rename_key`
+## ------------------------------------------------
+
+db <- rlowdb$new("database.json")
+db$insert("users", list(id = 1, nm = "Alice"))
+db$rename_key("users", "nm", "name")
+db$list_keys("users")
+unlink("database.json")
+
+## ------------------------------------------------
+## Method `rlowdb$remove_key`
+## ------------------------------------------------
+
+db <- rlowdb$new("database.json")
+db$insert("users", list(id = 1, name = "Alice", password = "1234"))
+db$remove_key("users", "password")
+db$list_keys("users")
+unlink("database.json")
 }
 \section{Methods}{
 \subsection{Public methods}{
@@ -372,6 +460,8 @@ try(db$insert("users", list(id = "1", name = "")))
 \item \href{#method-rlowdb-update}{\code{rlowdb$update()}}
 \item \href{#method-rlowdb-upsert}{\code{rlowdb$upsert()}}
 \item \href{#method-rlowdb-delete}{\code{rlowdb$delete()}}
+\item \href{#method-rlowdb-update_where}{\code{rlowdb$update_where()}}
+\item \href{#method-rlowdb-delete_where}{\code{rlowdb$delete_where()}}
 \item \href{#method-rlowdb-query}{\code{rlowdb$query()}}
 \item \href{#method-rlowdb-filter}{\code{rlowdb$filter()}}
 \item \href{#method-rlowdb-drop}{\code{rlowdb$drop()}}
@@ -398,6 +488,10 @@ try(db$insert("users", list(id = "1", name = "")))
 \item \href{#method-rlowdb-sample_records}{\code{rlowdb$sample_records()}}
 \item \href{#method-rlowdb-set_schema}{\code{rlowdb$set_schema()}}
 \item \href{#method-rlowdb-get_schema}{\code{rlowdb$get_schema()}}
+\item \href{#method-rlowdb-to_data_frame}{\code{rlowdb$to_data_frame()}}
+\item \href{#method-rlowdb-distinct_values}{\code{rlowdb$distinct_values()}}
+\item \href{#method-rlowdb-rename_key}{\code{rlowdb$rename_key()}}
+\item \href{#method-rlowdb-remove_key}{\code{rlowdb$remove_key()}}
 \item \href{#method-rlowdb-reload}{\code{rlowdb$reload()}}
 \item \href{#method-rlowdb-clone}{\code{rlowdb$clone()}}
 }
@@ -718,6 +812,99 @@ unlink("database.json")
 
 }
 \if{html}{\out{<hr>}}
+\if{html}{\out{<a id="method-rlowdb-update_where"></a>}}
+\if{latex}{\out{\hypertarget{method-rlowdb-update_where}{}}}
+\subsection{Method \code{update_where()}}{
+Update every record of a collection that satisfies a condition string.
+Unlike `update()`, which matches a single key/value pair, `update_where()`
+accepts the same kind of condition as `query()`. If a schema is defined
+for the collection, every updated record is validated before any change
+is applied (all-or-nothing).
+\subsection{Usage}{
+\if{html}{\out{<div class="r">}}\preformatted{rlowdb$update_where(collection, condition, new_data, env = parent.frame())}\if{html}{\out{</div>}}
+}
+
+\subsection{Arguments}{
+\if{html}{\out{<div class="arguments">}}
+\describe{
+\item{\code{collection}}{The collection name.}
+
+\item{\code{condition}}{A string representing a logical condition, e.g. `"age > 30 & active == TRUE"`.}
+
+\item{\code{new_data}}{A named list containing the updated data.}
+
+\item{\code{env}}{The environment in which variables referenced in `condition`
+(other than the record's own fields) are looked up. Defaults to the
+calling environment.}
+}
+\if{html}{\out{</div>}}
+}
+\subsection{Returns}{
+The rlowdb object, invisibly. A message is printed when no record matches.
+}
+\subsection{Examples}{
+\if{html}{\out{<div class="r example copy">}}
+\preformatted{db <- rlowdb$new("database.json")
+db$bulk_insert("users", list(
+  list(id = 1, name = "Alice", age = 25),
+  list(id = 2, name = "Bob", age = 32),
+  list(id = 3, name = "Charlie", age = 40)
+))
+db$update_where("users", "age > 30", list(senior = TRUE))
+db$get_data_collection("users")
+unlink("database.json")
+}
+\if{html}{\out{</div>}}
+
+}
+
+}
+\if{html}{\out{<hr>}}
+\if{html}{\out{<a id="method-rlowdb-delete_where"></a>}}
+\if{latex}{\out{\hypertarget{method-rlowdb-delete_where}{}}}
+\subsection{Method \code{delete_where()}}{
+Delete every record of a collection that satisfies a condition string.
+Unlike `delete()`, which matches a single key/value pair, `delete_where()`
+accepts the same kind of condition as `query()`. To remove every record,
+use `clear()` instead.
+\subsection{Usage}{
+\if{html}{\out{<div class="r">}}\preformatted{rlowdb$delete_where(collection, condition, env = parent.frame())}\if{html}{\out{</div>}}
+}
+
+\subsection{Arguments}{
+\if{html}{\out{<div class="arguments">}}
+\describe{
+\item{\code{collection}}{The collection name.}
+
+\item{\code{condition}}{A non-empty string representing a logical condition, e.g. `"age < 18"`.}
+
+\item{\code{env}}{The environment in which variables referenced in `condition`
+(other than the record's own fields) are looked up. Defaults to the
+calling environment.}
+}
+\if{html}{\out{</div>}}
+}
+\subsection{Returns}{
+The rlowdb object, invisibly. A message is printed when no record matches.
+}
+\subsection{Examples}{
+\if{html}{\out{<div class="r example copy">}}
+\preformatted{db <- rlowdb$new("database.json")
+db$bulk_insert("users", list(
+  list(id = 1, name = "Alice", age = 25),
+  list(id = 2, name = "Bob", age = 15),
+  list(id = 3, name = "Charlie", age = 12)
+))
+db$delete_where("users", "age < 18")
+db$get_data_collection("users")
+unlink("database.json")
+}
+\if{html}{\out{</div>}}
+
+}
+
+}
+\if{html}{\out{<hr>}}
 \if{html}{\out{<a id="method-rlowdb-query"></a>}}
 \if{latex}{\out{\hypertarget{method-rlowdb-query}{}}}
 \subsection{Method \code{query()}}{
@@ -726,7 +913,15 @@ This function allows filtering records from a collection using a condition
 string that is evaluated dynamically. The condition supports multiple logical
 expressions using standard R operators (e.g., `>`, `<`, `==`, `&`, `|`).
 \subsection{Usage}{
-\if{html}{\out{<div class="r">}}\preformatted{rlowdb$query(collection, condition = NULL)}\if{html}{\out{</div>}}
+\if{html}{\out{<div class="r">}}\preformatted{rlowdb$query(
+  collection,
+  condition = NULL,
+  select = NULL,
+  sort_by = NULL,
+  decreasing = FALSE,
+  limit = NULL,
+  env = parent.frame()
+)}\if{html}{\out{</div>}}
 }
 
 \subsection{Arguments}{
@@ -738,7 +933,26 @@ expressions using standard R operators (e.g., `>`, `<`, `==`, `&`, `|`).
 - Supports comparisons (`>`, `<`, `>=`, `<=`, `==`, `!=`).
 - Allows logical operators (`&` for AND, `|` for OR).
 - Example: `"views > 200 & id > 2"`.
-- If `NULL` or an empty string (`""`), returns all records.}
+- If `NULL` or an empty string (`""`), returns all records.
+- Variables that are not fields of the record are looked up in `env`.
+- A key that exists in the collection but is missing from a record is
+  treated as `NA` for that record (so `"age > 30"` skips records without
+  an `age`, and `"is.na(age)"` selects them).}
+
+\item{\code{select}}{An optional character vector of keys to keep in each returned record.}
+
+\item{\code{sort_by}}{An optional character vector of keys to sort the result by.
+Records missing a sort key are placed last.}
+
+\item{\code{decreasing}}{Logical, whether to sort in decreasing order. Either a
+single value or one value per key in `sort_by`. Defaults to `FALSE`.}
+
+\item{\code{limit}}{An optional positive integer, the maximum number of records to return
+(applied after sorting).}
+
+\item{\code{env}}{The environment in which variables referenced in `condition`
+(other than the record's own fields) are looked up. Defaults to the
+calling environment.}
 }
 \if{html}{\out{</div>}}
 }
@@ -760,6 +974,13 @@ db$query("posts", "views > 100 | id == 1")
 
 # Query all posts (no condition)
 db$query("posts", "")
+
+# Top 2 posts by views, keeping only the title
+db$query("posts", sort_by = "views", decreasing = TRUE, limit = 2, select = "title")
+
+# Reference a variable from the calling environment
+min_views <- 200
+db$query("posts", "views >= min_views")
 
 unlink("database.json")
 }
@@ -1055,6 +1276,9 @@ Perform a Transaction with Rollback on Failure
 
 This method executes a sequence of operations as a transaction.
 If any operation fails, it rolls back all changes to maintain data integrity.
+While the transaction runs, nothing is written to the JSON file: if
+`auto_commit` is `TRUE`, the file is written once, after every operation
+succeeded. A failed transaction therefore leaves the file untouched.
 \subsection{Usage}{
 \if{html}{\out{<div class="r">}}\preformatted{rlowdb$transaction(transaction_fn)}\if{html}{\out{</div>}}
 }
@@ -1097,16 +1321,19 @@ Load a JSON backup and replace the current database.
 \subsection{Arguments}{
 \if{html}{\out{<div class="arguments">}}
 \describe{
-\item{\code{backup_path}}{The path of the backup JSON file.
-Allow users to quickly backup their database.}
+\item{\code{backup_path}}{The path of the backup JSON file.}
 }
 \if{html}{\out{</div>}}
+}
+\subsection{Returns}{
+The rlowdb object, invisibly.
 }
 }
 \if{html}{\out{<hr>}}
 \if{html}{\out{<a id="method-rlowdb-backup"></a>}}
 \if{latex}{\out{\hypertarget{method-rlowdb-backup}{}}}
 \subsection{Method \code{backup()}}{
+Allow users to quickly backup their database.
 \subsection{Usage}{
 \if{html}{\out{<div class="r">}}\preformatted{rlowdb$backup(backup_path)}\if{html}{\out{</div>}}
 }
@@ -1118,6 +1345,9 @@ Allow users to quickly backup their database.}
 }
 \if{html}{\out{</div>}}
 }
+\subsection{Returns}{
+The rlowdb object, invisibly.
+}
 }
 \if{html}{\out{<hr>}}
 \if{html}{\out{<a id="method-rlowdb-search"></a>}}
@@ -1128,7 +1358,7 @@ Search Records in a Collection
 This method searches for records in a collection where a specified key's value
 contains a given search term.
 \subsection{Usage}{
-\if{html}{\out{<div class="r">}}\preformatted{rlowdb$search(collection, key, term, ignore.case = FALSE)}\if{html}{\out{</div>}}
+\if{html}{\out{<div class="r">}}\preformatted{rlowdb$search(collection, key, term, ignore.case = FALSE, fixed = FALSE)}\if{html}{\out{</div>}}
 }
 
 \subsection{Arguments}{
@@ -1138,14 +1368,19 @@ contains a given search term.
 
 \item{\code{key}}{A character string specifying the field to search within.}
 
-\item{\code{term}}{A character string specifying the term to search for.}
+\item{\code{term}}{A character string specifying the term to search for.
+Interpreted as a regular expression unless `fixed = TRUE`.}
 
 \item{\code{ignore.case}}{A logical value indicating whether the search should be case-insensitive (default: `FALSE`).}
+
+\item{\code{fixed}}{If `TRUE`, `term` is matched literally instead of as a
+regular expression (default: `FALSE`).}
 }
 \if{html}{\out{</div>}}
 }
 \subsection{Returns}{
 A list of matching records. Returns an empty list if no matches are found.
+  Records that do not have the key are never matched.
 }
 \subsection{Examples}{
 \if{html}{\out{<div class="r example copy">}}
@@ -1159,6 +1394,9 @@ db$search("users", "name", "Alice", ignore.case = FALSE)
 
 # Case-insensitive search
 db$search("users", "name", "alice", ignore.case = TRUE)
+
+# Literal (non-regex) search
+db$search("users", "name", "A.", fixed = TRUE)
 unlink("database.json")
 }
 \if{html}{\out{</div>}}
@@ -1174,6 +1412,12 @@ Insert Multiple Records into a Collection
 
 This method inserts multiple records into a specified collection at once.
 Each record should be a named list representing an entry in the collection.
+A `data.frame` can also be supplied, in which case each row becomes a record
+(factor columns are converted to character).
+
+Default values (see the `default_values` parameter of `new()`) are
+applied to every record, and if a schema is defined for the collection,
+every record is validated before any of them is inserted (all-or-nothing).
 \subsection{Usage}{
 \if{html}{\out{<div class="r">}}\preformatted{rlowdb$bulk_insert(collection, records)}\if{html}{\out{</div>}}
 }
@@ -1183,7 +1427,8 @@ Each record should be a named list representing an entry in the collection.
 \describe{
 \item{\code{collection}}{A character string specifying the name of the collection.}
 
-\item{\code{records}}{A list of named lists, where each named list represents a record to insert.}
+\item{\code{records}}{A list of named lists, where each named list represents a record to insert,
+or a `data.frame`.}
 }
 \if{html}{\out{</div>}}
 }
@@ -1196,6 +1441,10 @@ db$bulk_insert("users", list(
   list(id = 3, name = "Charlie", age = 40)
 ))
 db$count("users")
+
+# Insert the rows of a data.frame
+db$bulk_insert("cars", head(mtcars[, c("mpg", "cyl")], 3))
+db$get_data_collection("cars")
 unlink("database.json")
 }
 \if{html}{\out{</div>}}
@@ -1422,7 +1671,7 @@ unlink("database.json")
 Clone an existing collection to a new collection with a different name.
 This creates an exact copy of the original collection's records under the new name.
 \subsection{Usage}{
-\if{html}{\out{<div class="r">}}\preformatted{rlowdb$clone_collection(from, to)}\if{html}{\out{</div>}}
+\if{html}{\out{<div class="r">}}\preformatted{rlowdb$clone_collection(from, to, overwrite = FALSE)}\if{html}{\out{</div>}}
 }
 
 \subsection{Arguments}{
@@ -1545,7 +1794,9 @@ try(db$insert("users", list(id = "1", name = "")))
 \if{html}{\out{<a id="method-rlowdb-get_schema"></a>}}
 \if{latex}{\out{\hypertarget{method-rlowdb-get_schema}{}}}
 \subsection{Method \code{get_schema()}}{
-Retrieve the schema for a specific collection
+Retrieve the schema for a specific collection. Since a schema can be
+defined before the collection receives its first record, the collection
+does not need to exist.
 \subsection{Usage}{
 \if{html}{\out{<div class="r">}}\preformatted{rlowdb$get_schema(collection)}\if{html}{\out{</div>}}
 }
@@ -1558,8 +1809,156 @@ Retrieve the schema for a specific collection
 \if{html}{\out{</div>}}
 }
 \subsection{Returns}{
-list
+The schema (a named list), or `NULL` if no schema is defined.
 }
+}
+\if{html}{\out{<hr>}}
+\if{html}{\out{<a id="method-rlowdb-to_data_frame"></a>}}
+\if{latex}{\out{\hypertarget{method-rlowdb-to_data_frame}{}}}
+\subsection{Method \code{to_data_frame()}}{
+Convert a collection into a `data.frame`, one row per record and one
+column per key. Keys missing from a record are filled with `NA`;
+non scalar values (vectors, nested lists) become list-columns.
+\subsection{Usage}{
+\if{html}{\out{<div class="r">}}\preformatted{rlowdb$to_data_frame(collection)}\if{html}{\out{</div>}}
+}
+
+\subsection{Arguments}{
+\if{html}{\out{<div class="arguments">}}
+\describe{
+\item{\code{collection}}{The collection name}
+}
+\if{html}{\out{</div>}}
+}
+\subsection{Returns}{
+A `data.frame`. An empty collection returns an empty `data.frame`.
+}
+\subsection{Examples}{
+\if{html}{\out{<div class="r example copy">}}
+\preformatted{db <- rlowdb$new("database.json")
+db$bulk_insert("users", list(
+  list(id = 1, name = "Alice", age = 25),
+  list(id = 2, name = "Bob"),
+  list(id = 3, name = "Charlie", age = 40)
+))
+db$to_data_frame("users")
+unlink("database.json")
+}
+\if{html}{\out{</div>}}
+
+}
+
+}
+\if{html}{\out{<hr>}}
+\if{html}{\out{<a id="method-rlowdb-distinct_values"></a>}}
+\if{latex}{\out{\hypertarget{method-rlowdb-distinct_values}{}}}
+\subsection{Method \code{distinct_values()}}{
+Retrieve the distinct values of a key within a collection.
+Records that do not have the key are ignored.
+\subsection{Usage}{
+\if{html}{\out{<div class="r">}}\preformatted{rlowdb$distinct_values(collection, key)}\if{html}{\out{</div>}}
+}
+
+\subsection{Arguments}{
+\if{html}{\out{<div class="arguments">}}
+\describe{
+\item{\code{collection}}{The collection name}
+
+\item{\code{key}}{The key name}
+}
+\if{html}{\out{</div>}}
+}
+\subsection{Returns}{
+A vector of unique values (a list if the values cannot be
+  combined into an atomic vector), in order of first appearance.
+}
+\subsection{Examples}{
+\if{html}{\out{<div class="r example copy">}}
+\preformatted{db <- rlowdb$new("database.json")
+db$bulk_insert("users", list(
+  list(name = "Alice", city = "Algiers"),
+  list(name = "Bob", city = "Hamburg"),
+  list(name = "Charlie", city = "Algiers")
+))
+db$distinct_values("users", "city")
+unlink("database.json")
+}
+\if{html}{\out{</div>}}
+
+}
+
+}
+\if{html}{\out{<hr>}}
+\if{html}{\out{<a id="method-rlowdb-rename_key"></a>}}
+\if{latex}{\out{\hypertarget{method-rlowdb-rename_key}{}}}
+\subsection{Method \code{rename_key()}}{
+Rename a key in every record of a collection. The collection's schema
+and default values (if any) are updated accordingly.
+\subsection{Usage}{
+\if{html}{\out{<div class="r">}}\preformatted{rlowdb$rename_key(collection, key, new_key)}\if{html}{\out{</div>}}
+}
+
+\subsection{Arguments}{
+\if{html}{\out{<div class="arguments">}}
+\describe{
+\item{\code{collection}}{The collection name}
+
+\item{\code{key}}{The current key name}
+
+\item{\code{new_key}}{The new key name. It must not already exist in the collection.}
+}
+\if{html}{\out{</div>}}
+}
+\subsection{Returns}{
+The rlowdb object, invisibly.
+}
+\subsection{Examples}{
+\if{html}{\out{<div class="r example copy">}}
+\preformatted{db <- rlowdb$new("database.json")
+db$insert("users", list(id = 1, nm = "Alice"))
+db$rename_key("users", "nm", "name")
+db$list_keys("users")
+unlink("database.json")
+}
+\if{html}{\out{</div>}}
+
+}
+
+}
+\if{html}{\out{<hr>}}
+\if{html}{\out{<a id="method-rlowdb-remove_key"></a>}}
+\if{latex}{\out{\hypertarget{method-rlowdb-remove_key}{}}}
+\subsection{Method \code{remove_key()}}{
+Remove a key (and its values) from every record of a collection. The key
+is also removed from the collection's schema and default values (if any).
+\subsection{Usage}{
+\if{html}{\out{<div class="r">}}\preformatted{rlowdb$remove_key(collection, key)}\if{html}{\out{</div>}}
+}
+
+\subsection{Arguments}{
+\if{html}{\out{<div class="arguments">}}
+\describe{
+\item{\code{collection}}{The collection name}
+
+\item{\code{key}}{The key name to remove}
+}
+\if{html}{\out{</div>}}
+}
+\subsection{Returns}{
+The rlowdb object, invisibly.
+}
+\subsection{Examples}{
+\if{html}{\out{<div class="r example copy">}}
+\preformatted{db <- rlowdb$new("database.json")
+db$insert("users", list(id = 1, name = "Alice", password = "1234"))
+db$remove_key("users", "password")
+db$list_keys("users")
+unlink("database.json")
+}
+\if{html}{\out{</div>}}
+
+}
+
 }
 \if{html}{\out{<hr>}}
 \if{html}{\out{<a id="method-rlowdb-reload"></a>}}

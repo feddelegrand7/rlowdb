@@ -5,7 +5,7 @@
 #' for storing and managing structured data in R.
 #' It supports CRUD operations (Create, Read, Update, Delete)
 #' and enables querying with custom functions.
-#' @importFrom yyjsonr read_json_file write_json_file
+#' @importFrom yyjsonr read_json_file write_json_file read_json_str write_json_str
 #' @importFrom purrr keep safely map
 #' @importFrom R6 R6Class
 #' @importFrom rlang eval_tidy parse_expr abort
@@ -108,13 +108,8 @@ rlowdb <- R6::R6Class(
 
     get_data_key = function(collection, key) {
 
-      if (!collection %in% names(private$.data)) {
-        rlang::abort(sprintf("Error: Collection '%s' does not exist.", collection))
-      }
-
-      if (!any(sapply(private$.data[[collection]], function(item) key %in% names(item)))) {
-        rlang::abort(sprintf("Error: Key '%s' does not exist in collection '%s'.", key, collection))
-      }
+      private$.check_collection(collection)
+      private$.check_key(collection, key)
 
       sapply(private$.data[[collection]], function(x) {
         x[[key]]
@@ -134,19 +129,11 @@ rlowdb <- R6::R6Class(
     #'
     insert = function(collection, record) {
 
-      if (!is.list(record) || is.null(names(record)) || !all(nzchar(names(record)))) {
-        rlang::abort("Error: 'record' must be a named list with valid field names.")
-      }
+      private$.check_named_list(record, "record")
+
+      record <- private$.prepare_record(collection, record)
 
       private$.ensure_key(collection)
-
-      private$.validate_record(collection, record)
-
-      default_values <- private$.default_values[[collection]]
-
-      if (!is.null(default_values)) {
-        record <- purrr::list_modify(default_values, !!!record)
-      }
 
       private$.data[[collection]] <- append(private$.data[[collection]], list(record))
 
@@ -200,25 +187,19 @@ rlowdb <- R6::R6Class(
     #'
     update = function(collection, key, value, new_data) {
 
-      if (!is.list(new_data) || is.null(names(new_data)) || !all(nzchar(names(new_data)))) {
-        rlang::abort("Error: 'new_data' must be a named list with valid field names.")
-      }
+      private$.check_named_list(new_data, "new_data")
 
       index <- private$.find_index_by_key(collection, key, value)
       if (length(index) > 0) {
-        for (i in index) {
-          private$.data[[collection]][[i]] <- modifyList(private$.data[[collection]][[i]], new_data)
-        }
+        private$.update_indices(collection, index, new_data)
 
         if (private$.verbose) {
           cli::cli_alert_success(
-            "Value {value} successfully updated with {new_data}"
+            "{length(index)} record{?s} updated in collection '{collection}' where '{key}' = '{value}'"
           )
         }
 
-        if (private$.auto_commit) {
-          private$.write_data()
-        }
+        private$.maybe_commit()
 
         invisible(self)
 
@@ -242,14 +223,12 @@ rlowdb <- R6::R6Class(
     #'
     upsert = function(collection, key, value, new_data) {
 
-      if (!is.list(new_data) || is.null(names(new_data)) || !all(nzchar(names(new_data)))) {
-        rlang::abort("Error: 'new_data' must be a named list with valid field names.")
-      }
+      private$.check_named_list(new_data, "new_data")
 
       if (self$exists_value(collection, key, value)) {
         self$update(collection, key, value, new_data)
       } else {
-        record <- c(setNames(list(value), key), new_data)
+        record <- c(stats::setNames(list(value), key), new_data)
         self$insert(collection, record)
       }
 
@@ -289,6 +268,99 @@ rlowdb <- R6::R6Class(
     },
 
     #' @description
+    #' Update every record of a collection that satisfies a condition string.
+    #' Unlike `update()`, which matches a single key/value pair, `update_where()`
+    #' accepts the same kind of condition as `query()`. If a schema is defined
+    #' for the collection, every updated record is validated before any change
+    #' is applied (all-or-nothing).
+    #' @param collection The collection name.
+    #' @param condition A string representing a logical condition, e.g. `"age > 30 & active == TRUE"`.
+    #' @param new_data A named list containing the updated data.
+    #' @param env The environment in which variables referenced in `condition`
+    #'   (other than the record's own fields) are looked up. Defaults to the
+    #'   calling environment.
+    #' @return The rlowdb object, invisibly. A message is printed when no record matches.
+    #' @examples
+    #' db <- rlowdb$new("database.json")
+    #' db$bulk_insert("users", list(
+    #'   list(id = 1, name = "Alice", age = 25),
+    #'   list(id = 2, name = "Bob", age = 32),
+    #'   list(id = 3, name = "Charlie", age = 40)
+    #' ))
+    #' db$update_where("users", "age > 30", list(senior = TRUE))
+    #' db$get_data_collection("users")
+    #' unlink("database.json")
+    update_where = function(collection, condition, new_data, env = parent.frame()) {
+
+      private$.check_collection(collection)
+      private$.check_named_list(new_data, "new_data")
+
+      index <- private$.match_condition(collection, condition, env)
+
+      if (length(index) == 0) {
+        cli::cli_alert_info("No record in '{collection}' matches the condition, nothing updated")
+        return(invisible(self))
+      }
+
+      private$.update_indices(collection, index, new_data)
+
+      if (private$.verbose) {
+        cli::cli_alert_success("{length(index)} record{?s} updated in collection '{collection}'")
+      }
+
+      private$.maybe_commit()
+
+      invisible(self)
+    },
+
+    #' @description
+    #' Delete every record of a collection that satisfies a condition string.
+    #' Unlike `delete()`, which matches a single key/value pair, `delete_where()`
+    #' accepts the same kind of condition as `query()`. To remove every record,
+    #' use `clear()` instead.
+    #' @param collection The collection name.
+    #' @param condition A non-empty string representing a logical condition, e.g. `"age < 18"`.
+    #' @param env The environment in which variables referenced in `condition`
+    #'   (other than the record's own fields) are looked up. Defaults to the
+    #'   calling environment.
+    #' @return The rlowdb object, invisibly. A message is printed when no record matches.
+    #' @examples
+    #' db <- rlowdb$new("database.json")
+    #' db$bulk_insert("users", list(
+    #'   list(id = 1, name = "Alice", age = 25),
+    #'   list(id = 2, name = "Bob", age = 15),
+    #'   list(id = 3, name = "Charlie", age = 12)
+    #' ))
+    #' db$delete_where("users", "age < 18")
+    #' db$get_data_collection("users")
+    #' unlink("database.json")
+    delete_where = function(collection, condition, env = parent.frame()) {
+
+      private$.check_collection(collection)
+
+      if (is.null(condition) || identical(condition, "")) {
+        rlang::abort("Error: 'condition' must be a non-empty string. Use 'clear()' to remove all records.")
+      }
+
+      index <- private$.match_condition(collection, condition, env)
+
+      if (length(index) == 0) {
+        cli::cli_alert_info("No record in '{collection}' matches the condition, nothing deleted")
+        return(invisible(self))
+      }
+
+      private$.data[[collection]] <- private$.data[[collection]][-index]
+
+      if (private$.verbose) {
+        cli::cli_alert_success("{length(index)} record{?s} deleted from collection '{collection}'")
+      }
+
+      private$.maybe_commit()
+
+      invisible(self)
+    },
+
+    #' @description
     #' Query a collection using a condition string.
     #' This function allows filtering records from a collection using a condition
     #' string that is evaluated dynamically. The condition supports multiple logical
@@ -300,6 +372,20 @@ rlowdb <- R6::R6Class(
     #'   - Allows logical operators (`&` for AND, `|` for OR).
     #'   - Example: `"views > 200 & id > 2"`.
     #'   - If `NULL` or an empty string (`""`), returns all records.
+    #'   - Variables that are not fields of the record are looked up in `env`.
+    #'   - A key that exists in the collection but is missing from a record is
+    #'     treated as `NA` for that record (so `"age > 30"` skips records without
+    #'     an `age`, and `"is.na(age)"` selects them).
+    #' @param select An optional character vector of keys to keep in each returned record.
+    #' @param sort_by An optional character vector of keys to sort the result by.
+    #'   Records missing a sort key are placed last.
+    #' @param decreasing Logical, whether to sort in decreasing order. Either a
+    #'   single value or one value per key in `sort_by`. Defaults to `FALSE`.
+    #' @param limit An optional positive integer, the maximum number of records to return
+    #'   (applied after sorting).
+    #' @param env The environment in which variables referenced in `condition`
+    #'   (other than the record's own fields) are looked up. Defaults to the
+    #'   calling environment.
     #'
     #' @return A list of records that satisfy the condition. If no records match, returns an empty list.
     #'
@@ -318,27 +404,56 @@ rlowdb <- R6::R6Class(
     #' # Query all posts (no condition)
     #' db$query("posts", "")
     #'
+    #' # Top 2 posts by views, keeping only the title
+    #' db$query("posts", sort_by = "views", decreasing = TRUE, limit = 2, select = "title")
+    #'
+    #' # Reference a variable from the calling environment
+    #' min_views <- 200
+    #' db$query("posts", "views >= min_views")
+    #'
     #' unlink("database.json")
-    query = function(collection, condition = NULL) {
-      if (!collection %in% names(private$.data)) {
-        rlang::abort(sprintf("Error: Collection '%s' does not exist.", collection))
+    query = function(
+    collection,
+    condition = NULL,
+    select = NULL,
+    sort_by = NULL,
+    decreasing = FALSE,
+    limit = NULL,
+    env = parent.frame()
+    ) {
+
+      private$.check_collection(collection)
+
+      index <- private$.match_condition(collection, condition, env)
+      records <- private$.data[[collection]][index]
+
+      if (!is.null(sort_by)) {
+        if (!is.character(sort_by) || length(sort_by) == 0) {
+          rlang::abort("Error: 'sort_by' must be a character vector of key names.")
+        }
+        if (!is.logical(decreasing) || !length(decreasing) %in% c(1, length(sort_by))) {
+          rlang::abort("Error: 'decreasing' must be a logical of length 1 or of the same length as 'sort_by'.")
+        }
+        records <- private$.sort_records(records, sort_by, decreasing)
       }
 
-      records <- private$.data[[collection]]
-
-      if (is.null(condition) || condition == "") {
-        return(records)
+      if (!is.null(limit)) {
+        if (!is.numeric(limit) || length(limit) != 1 || is.na(limit) || limit < 0) {
+          rlang::abort("Error: 'limit' must be a single non-negative number.")
+        }
+        records <- utils::head(records, limit)
       }
 
-      filtered_records <- purrr::keep(records, function(record) {
-        tryCatch({
-          rlang::eval_tidy(rlang::parse_expr(condition), data = record)
-        }, error = function(e) {
-          rlang::abort(sprintf("Error in evaluating condition: '%s'", condition))
+      if (!is.null(select)) {
+        if (!is.character(select)) {
+          rlang::abort("Error: 'select' must be a character vector of key names.")
+        }
+        records <- lapply(records, function(record) {
+          record[intersect(select, names(record))]
         })
-      })
+      }
 
-      return(filtered_records)
+      records
     },
 
     #' @description
@@ -529,17 +644,9 @@ rlowdb <- R6::R6Class(
     #' unlink("database.json")
     exists_key = function(collection, key) {
 
-      if (!collection %in% names(private$.data)) {
-        rlang::abort(sprintf("Error: Collection '%s' does not exist.", collection))
-      }
+      private$.check_collection(collection)
 
-      exists_key <- any(
-        sapply(private$.data[[collection]], function(item) {
-          key %in% names(item)
-        })
-      )
-
-      exists_key
+      private$.has_key(collection, key)
 
     },
 
@@ -571,6 +678,9 @@ rlowdb <- R6::R6Class(
     #'
     #' This method executes a sequence of operations as a transaction.
     #' If any operation fails, it rolls back all changes to maintain data integrity.
+    #' While the transaction runs, nothing is written to the JSON file: if
+    #' `auto_commit` is `TRUE`, the file is written once, after every operation
+    #' succeeded. A failed transaction therefore leaves the file untouched.
     #' @param transaction_fn A function that performs operations on `self`. It should not return a value.
     #' @examples
     #' db <- rlowdb$new("database.json")
@@ -590,27 +700,34 @@ rlowdb <- R6::R6Class(
         rlang::abort("Error: 'transaction_fn' must be a function.")
       }
       original_data <- private$.data
-      tryCatch({
-        transaction_fn()
+      original_auto_commit <- private$.auto_commit
 
-        if (private$.verbose) {
-          cli::cli_alert_success("Transaction successfully operated")
+      # defer every write until the whole transaction succeeded
+      private$.auto_commit <- FALSE
+      on.exit(private$.auto_commit <- original_auto_commit, add = TRUE)
+
+      tryCatch(
+        transaction_fn(),
+        error = function(e) {
+          private$.data <- original_data
+          rlang::abort(sprintf("Transaction failed: %s", conditionMessage(e)))
         }
+      )
 
-        if (private$.auto_commit) {
-          private$.write_data()
-        }
+      if (private$.verbose) {
+        cli::cli_alert_success("Transaction successfully operated")
+      }
 
-        invisible(self)
+      if (original_auto_commit) {
+        private$.write_data()
+      }
 
-      }, error = function(e) {
-        private$.data <- original_data
-        rlang::abort(sprintf("Transaction failed: %s", e$message))
-      })
+      invisible(self)
     },
 
     #' @description Load a JSON backup and replace the current database.
     #' @param backup_path The path of the backup JSON file.
+    #' @return The rlowdb object, invisibly.
 
     restore = function(backup_path) {
 
@@ -635,8 +752,9 @@ rlowdb <- R6::R6Class(
       invisible(self)
     },
 
-    #' Allow users to quickly backup their database.
+    #' @description Allow users to quickly backup their database.
     #' @param backup_path The path of the backup JSON file
+    #' @return The rlowdb object, invisibly.
 
     backup = function(backup_path) {
 
@@ -649,6 +767,8 @@ rlowdb <- R6::R6Class(
       if (private$.verbose) {
         cli::cli_alert_success("Backup successfully created at {backup_path}")
       }
+
+      invisible(self)
     },
 
     #' @description
@@ -660,9 +780,13 @@ rlowdb <- R6::R6Class(
     #' @param collection A character string specifying the name of the collection.
     #' @param key A character string specifying the field to search within.
     #' @param term A character string specifying the term to search for.
+    #'   Interpreted as a regular expression unless `fixed = TRUE`.
     #' @param ignore.case A logical value indicating whether the search should be case-insensitive (default: `FALSE`).
+    #' @param fixed If `TRUE`, `term` is matched literally instead of as a
+    #'   regular expression (default: `FALSE`).
     #'
     #' @return A list of matching records. Returns an empty list if no matches are found.
+    #'   Records that do not have the key are never matched.
     #'
     #' @examples
     #' db <- rlowdb$new("database.json")
@@ -675,26 +799,30 @@ rlowdb <- R6::R6Class(
     #'
     #' # Case-insensitive search
     #' db$search("users", "name", "alice", ignore.case = TRUE)
+    #'
+    #' # Literal (non-regex) search
+    #' db$search("users", "name", "A.", fixed = TRUE)
     #' unlink("database.json")
-    search = function(collection, key, term, ignore.case = FALSE) {
-      if (!self$exists_collection(collection)) {
-        rlang::abort(sprintf("Error: Collection '%s' does not exist.", collection))
+    search = function(collection, key, term, ignore.case = FALSE, fixed = FALSE) {
+      private$.check_collection(collection)
+      private$.check_key(collection, key)
+
+      term <- as.character(term)
+
+      if (fixed && ignore.case) {
+        # grepl() ignores 'ignore.case' when 'fixed = TRUE'
+        matcher <- function(value) grepl(tolower(term), tolower(value), fixed = TRUE)
+      } else {
+        matcher <- function(value) grepl(term, value, ignore.case = ignore.case, fixed = fixed)
       }
 
-      if (!self$exists_key(collection, key)) {
-        rlang::abort(sprintf("Error: Key '%s' does not exist in collection '%s'.", key, collection))
-      }
-
-      matching_records <- purrr::keep(private$.data[[collection]], function(item) {
-
-        value <- as.character(item[[key]])
-        term <- as.character(term)
-
-        grepl(term, value, ignore.case = TRUE)
-
+      purrr::keep(private$.data[[collection]], function(item) {
+        value <- item[[key]]
+        if (is.null(value) || length(value) == 0) {
+          return(FALSE)
+        }
+        isTRUE(any(matcher(as.character(unlist(value)))))
       })
-
-      matching_records
     },
 
     #' @description
@@ -702,9 +830,16 @@ rlowdb <- R6::R6Class(
     #'
     #' This method inserts multiple records into a specified collection at once.
     #' Each record should be a named list representing an entry in the collection.
+    #' A `data.frame` can also be supplied, in which case each row becomes a record
+    #' (factor columns are converted to character).
+    #'
+    #' Default values (see the `default_values` parameter of `new()`) are
+    #' applied to every record, and if a schema is defined for the collection,
+    #' every record is validated before any of them is inserted (all-or-nothing).
     #'
     #' @param collection A character string specifying the name of the collection.
-    #' @param records A list of named lists, where each named list represents a record to insert.
+    #' @param records A list of named lists, where each named list represents a record to insert,
+    #'   or a `data.frame`.
     #'
     #' @examples
     #' db <- rlowdb$new("database.json")
@@ -714,30 +849,40 @@ rlowdb <- R6::R6Class(
     #'   list(id = 3, name = "Charlie", age = 40)
     #' ))
     #' db$count("users")
+    #'
+    #' # Insert the rows of a data.frame
+    #' db$bulk_insert("cars", head(mtcars[, c("mpg", "cyl")], 3))
+    #' db$get_data_collection("cars")
     #' unlink("database.json")
     bulk_insert = function(collection, records) {
 
-      if (!is.list(records) || length(records) == 0) {
-        rlang::abort("Error: 'records' must be a non-empty list of named lists.")
+      if (is.data.frame(records)) {
+        records <- private$.data_frame_to_records(records)
       }
 
-      valid_records <- sapply(records, function(record) {
+      if (!is.list(records) || length(records) == 0) {
+        rlang::abort("Error: 'records' must be a non-empty list of named lists or a non-empty data.frame.")
+      }
+
+      valid_records <- vapply(records, function(record) {
         is.list(record) && !is.null(names(record)) && all(nzchar(names(record)))
-      })
+      }, logical(1))
 
       if (!all(valid_records)) {
         rlang::abort("Error: Each record must be a named list with valid field names.")
       }
 
-      if (is.null(private$.data[[collection]])) {
-        private$.data[[collection]] <- list()
-      }
+      records <- unname(lapply(records, function(record) {
+        private$.prepare_record(collection, record)
+      }))
+
+      private$.ensure_key(collection)
 
       private$.data[[collection]] <- c(private$.data[[collection]], records)
 
       if (private$.verbose) {
         cli::cli_alert_success(
-          "Bulk insertion successfull"
+          "{length(records)} record{?s} successfully inserted into collection '{collection}'"
         )
       }
 
@@ -978,7 +1123,7 @@ rlowdb <- R6::R6Class(
     #' db$clone_collection("users", "users_backup")
     #' db$list_collections()
     #' unlink("database.json")
-    clone_collection = function(from, to) {
+    clone_collection = function(from, to, overwrite = FALSE) {
 
       if (from == to) {
         rlang::abort("Both collections have the same name")
@@ -986,6 +1131,12 @@ rlowdb <- R6::R6Class(
 
       if (!self$exists_collection(from)) {
         rlang::abort(sprintf("Error: Source collection '%s' does not exist.", from))
+      }
+
+      if (self$exists_collection(to) && !isTRUE(overwrite)) {
+        rlang::abort(sprintf(
+          "Error: Collection '%s' already exists. Use 'overwrite = TRUE' to replace it.", to
+        ))
       }
 
       private$.data[[to]] <- private$.data[[from]]
@@ -1116,18 +1267,173 @@ rlowdb <- R6::R6Class(
     },
 
     #' @description
-    #' Retrieve the schema for a specific collection
+    #' Retrieve the schema for a specific collection. Since a schema can be
+    #' defined before the collection receives its first record, the collection
+    #' does not need to exist.
     #'
     #' @param collection The collection name
-    #' @return list
+    #' @return The schema (a named list), or `NULL` if no schema is defined.
     #'
 
     get_schema = function(collection) {
-
-      if (!self$exists_collection(collection)) {
-        rlang::abort(sprintf("Error: Collection '%s' does not exist.", collection))
-      }
       private$.schemas[[collection]]
+    },
+
+    #' @description
+    #' Convert a collection into a `data.frame`, one row per record and one
+    #' column per key. Keys missing from a record are filled with `NA`;
+    #' non scalar values (vectors, nested lists) become list-columns.
+    #'
+    #' @param collection The collection name
+    #' @return A `data.frame`. An empty collection returns an empty `data.frame`.
+    #'
+    #' @examples
+    #' db <- rlowdb$new("database.json")
+    #' db$bulk_insert("users", list(
+    #'   list(id = 1, name = "Alice", age = 25),
+    #'   list(id = 2, name = "Bob"),
+    #'   list(id = 3, name = "Charlie", age = 40)
+    #' ))
+    #' db$to_data_frame("users")
+    #' unlink("database.json")
+    to_data_frame = function(collection) {
+      private$.check_collection(collection)
+
+      records <- private$.data[[collection]]
+
+      if (length(records) == 0) {
+        return(data.frame())
+      }
+
+      json <- yyjsonr::write_json_str(records, opts = list(auto_unbox = TRUE))
+
+      yyjsonr::read_json_str(json, opts = list(arr_of_objs_to_df = TRUE))
+    },
+
+    #' @description
+    #' Retrieve the distinct values of a key within a collection.
+    #' Records that do not have the key are ignored.
+    #'
+    #' @param collection The collection name
+    #' @param key The key name
+    #' @return A vector of unique values (a list if the values cannot be
+    #'   combined into an atomic vector), in order of first appearance.
+    #'
+    #' @examples
+    #' db <- rlowdb$new("database.json")
+    #' db$bulk_insert("users", list(
+    #'   list(name = "Alice", city = "Algiers"),
+    #'   list(name = "Bob", city = "Hamburg"),
+    #'   list(name = "Charlie", city = "Algiers")
+    #' ))
+    #' db$distinct_values("users", "city")
+    #' unlink("database.json")
+    distinct_values = function(collection, key) {
+      private$.check_collection(collection)
+      private$.check_key(collection, key)
+
+      values <- lapply(private$.data[[collection]], function(record) record[[key]])
+      values <- unique(Filter(Negate(is.null), values))
+
+      is_scalar <- vapply(values, function(value) {
+        is.atomic(value) && length(value) == 1
+      }, logical(1))
+
+      if (all(is_scalar)) unlist(values) else values
+    },
+
+    #' @description
+    #' Rename a key in every record of a collection. The collection's schema
+    #' and default values (if any) are updated accordingly.
+    #'
+    #' @param collection The collection name
+    #' @param key The current key name
+    #' @param new_key The new key name. It must not already exist in the collection.
+    #' @return The rlowdb object, invisibly.
+    #'
+    #' @examples
+    #' db <- rlowdb$new("database.json")
+    #' db$insert("users", list(id = 1, nm = "Alice"))
+    #' db$rename_key("users", "nm", "name")
+    #' db$list_keys("users")
+    #' unlink("database.json")
+    rename_key = function(collection, key, new_key) {
+      private$.check_collection(collection)
+      private$.check_key(collection, key)
+
+      if (!is.character(new_key) || length(new_key) != 1 || !nzchar(new_key)) {
+        rlang::abort("Error: 'new_key' must be a non-empty string.")
+      }
+
+      if (private$.has_key(collection, new_key)) {
+        rlang::abort(sprintf(
+          "Error: Key '%s' already exists in collection '%s'.", new_key, collection
+        ))
+      }
+
+      rename <- function(x) {
+        if (!is.null(x)) names(x)[names(x) == key] <- new_key
+        x
+      }
+
+      private$.data[[collection]] <- lapply(private$.data[[collection]], rename)
+
+      # keep the schema and the default values in sync with the data
+      if (!is.null(private$.schemas[[collection]])) {
+        private$.schemas[[collection]] <- rename(private$.schemas[[collection]])
+      }
+      if (!is.null(private$.default_values[[collection]])) {
+        private$.default_values[[collection]] <- rename(private$.default_values[[collection]])
+      }
+
+      if (private$.verbose) {
+        cli::cli_alert_success(
+          "Key '{key}' renamed to '{new_key}' in collection '{collection}'"
+        )
+      }
+
+      private$.maybe_commit()
+
+      invisible(self)
+    },
+
+    #' @description
+    #' Remove a key (and its values) from every record of a collection. The key
+    #' is also removed from the collection's schema and default values (if any).
+    #'
+    #' @param collection The collection name
+    #' @param key The key name to remove
+    #' @return The rlowdb object, invisibly.
+    #'
+    #' @examples
+    #' db <- rlowdb$new("database.json")
+    #' db$insert("users", list(id = 1, name = "Alice", password = "1234"))
+    #' db$remove_key("users", "password")
+    #' db$list_keys("users")
+    #' unlink("database.json")
+    remove_key = function(collection, key) {
+      private$.check_collection(collection)
+      private$.check_key(collection, key)
+
+      drop_key <- function(x) x[names(x) != key]
+
+      private$.data[[collection]] <- lapply(private$.data[[collection]], drop_key)
+
+      # keep the schema and the default values in sync with the data
+      if (!is.null(private$.schemas[[collection]])) {
+        private$.schemas[[collection]] <- drop_key(private$.schemas[[collection]])
+      }
+      if (!is.null(private$.default_values[[collection]])) {
+        private$.default_values[[collection]] <- drop_key(private$.default_values[[collection]])
+      }
+
+      if (private$.verbose) {
+        cli::cli_alert_success("Key '{key}' removed from collection '{collection}'")
+      }
+
+      private$.maybe_commit()
+
+      invisible(self)
     },
 
     #' @description Refreshes the in-memory database by re-reading the current state from the JSON file
@@ -1258,14 +1564,141 @@ rlowdb <- R6::R6Class(
       }
     },
 
-    .find_index_by_key = function(collection, key, value) {
+    .check_collection = function(collection) {
       if (!collection %in% names(private$.data)) {
         rlang::abort(sprintf("Error: Collection '%s' does not exist.", collection))
       }
-      if (!any(sapply(private$.data[[collection]], function(item) key %in% names(item)))) {
+    },
+
+    .has_key = function(collection, key) {
+      any(vapply(private$.data[[collection]], function(item) {
+        key %in% names(item)
+      }, logical(1)))
+    },
+
+    .check_key = function(collection, key) {
+      if (!private$.has_key(collection, key)) {
         rlang::abort(sprintf("Error: Key '%s' does not exist in collection '%s'.", key, collection))
       }
-      which(sapply(private$.data[[collection]], function(item) item[[key]] == value))
+    },
+
+    .check_named_list = function(x, arg) {
+      if (!is.list(x) || is.null(names(x)) || !all(nzchar(names(x)))) {
+        rlang::abort(sprintf("Error: '%s' must be a named list with valid field names.", arg))
+      }
+    },
+
+    .maybe_commit = function() {
+      if (private$.auto_commit) {
+        private$.write_data()
+      }
+    },
+
+    # merge the collection's default values (if any) into a record and
+    # validate the result against the collection's schema (if any)
+    .prepare_record = function(collection, record) {
+      default_values <- private$.default_values[[collection]]
+
+      if (!is.null(default_values)) {
+        record <- purrr::list_modify(default_values, !!!record)
+      }
+
+      private$.validate_record(collection, record)
+
+      record
+    },
+
+    # merge new_data into the records at the given indices. Every updated
+    # record is validated against the schema before anything is modified.
+    .update_indices = function(collection, index, new_data) {
+      updated <- lapply(private$.data[[collection]][index], function(record) {
+        utils::modifyList(record, new_data)
+      })
+
+      for (record in updated) {
+        private$.validate_record(collection, record)
+      }
+
+      private$.data[[collection]][index] <- updated
+    },
+
+    .data_frame_to_records = function(df) {
+      columns <- lapply(df, function(column) {
+        if (is.factor(column)) as.character(column) else column
+      })
+
+      lapply(seq_len(nrow(df)), function(i) {
+        lapply(columns, function(column) column[[i]])
+      })
+    },
+
+    .find_index_by_key = function(collection, key, value) {
+      private$.check_collection(collection)
+      private$.check_key(collection, key)
+      which(vapply(private$.data[[collection]], function(item) {
+        isTRUE(tryCatch(item[[key]] == value, error = function(e) FALSE))
+      }, logical(1)))
+    },
+
+    # return the indices of the records of a collection satisfying a
+    # condition string. NULL or "" matches every record.
+    .match_condition = function(collection, condition, env) {
+      records <- private$.data[[collection]]
+
+      if (is.null(condition) || identical(condition, "")) {
+        return(seq_along(records))
+      }
+
+      if (!is.character(condition) || length(condition) != 1) {
+        rlang::abort("Error: 'condition' must be a single character string.")
+      }
+
+      eval_error <- function(e) {
+        rlang::abort(sprintf("Error in evaluating condition: '%s'", condition))
+      }
+
+      expr <- tryCatch(rlang::parse_expr(condition), error = eval_error)
+
+      # keys present somewhere in the collection but missing from a given
+      # record are exposed as NA, so ragged records simply don't match
+      collection_keys <- unique(unlist(lapply(records, names)))
+
+      matches <- vapply(records, function(record) {
+        missing_keys <- setdiff(collection_keys, names(record))
+        record[missing_keys] <- NA
+        result <- tryCatch(
+          rlang::eval_tidy(expr, data = record, env = env),
+          error = eval_error
+        )
+        isTRUE(result)
+      }, logical(1))
+
+      which(matches)
+    },
+
+    # order records by one or several keys. Records missing a key
+    # (or holding a non scalar value) are placed last.
+    .sort_records = function(records, sort_by, decreasing) {
+      if (length(records) < 2) {
+        return(records)
+      }
+
+      sort_values <- lapply(sort_by, function(key) {
+        unlist(lapply(records, function(record) {
+          value <- record[[key]]
+          if (is.null(value) || is.list(value) || length(value) != 1) NA else value
+        }))
+      })
+
+      ordering <- do.call(
+        order,
+        c(
+          unname(sort_values),
+          list(decreasing = decreasing, na.last = TRUE, method = "radix")
+        )
+      )
+
+      records[ordering]
     }
   )
 )

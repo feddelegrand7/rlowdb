@@ -193,8 +193,9 @@ db$insert(
 
 Using the `transaction` method, you can insert a set of records and if
 an error occurs in the process, a `rollback` will be triggered to
-restore the initial state of the database. Note that the insertion has
-to be operated using a function:
+restore the initial state of the database. Nothing is written to the
+`json` file until the whole transaction succeeds. Note that the
+insertion has to be operated using a function:
 
 ``` r
 db$count("users")
@@ -503,7 +504,7 @@ db$get_data()
 
 ### Bulk Inserting
 
-You can insert many records at once using the `buld_insert` method:
+You can insert many records at once using the `bulk_insert` method:
 
 ``` r
 db$bulk_insert("users", list(
@@ -511,6 +512,14 @@ db$bulk_insert("users", list(
     list(id = 2, name = "Omar", age = 23),
     list(id = 3, name = "Nabil", age = 41)
 ))
+```
+
+`bulk_insert` also accepts a `data.frame`, each row becoming a record:
+
+``` r
+db$bulk_insert("cars", head(mtcars[, c("mpg", "cyl", "hp")], 3))
+db$count("cars")
+#> [1] 3
 ```
 
 ### Querying Data
@@ -600,6 +609,119 @@ db$query(collection = "users", condition = "age > 20 & id > 1")
 #> [1] 41
 ```
 
+Conditions can reference variables from your environment:
+
+``` r
+min_age <- 40
+db$query(collection = "users", condition = "age >= min_age")
+#> [[1]]
+#> [[1]]$id
+#> [1] 1
+#> 
+#> [[1]]$name
+#> [1] "Antoine"
+#> 
+#> [[1]]$age
+#> [1] 52
+#> 
+#> 
+#> [[2]]
+#> [[2]]$id
+#> [1] 3
+#> 
+#> [[2]]$name
+#> [1] "Nabil"
+#> 
+#> [[2]]$age
+#> [1] 41
+```
+
+You can also sort the result (`sort_by`, `decreasing`), keep only the
+first records (`limit`) and keep only some keys (`select`). Here are the
+two oldest users, names only:
+
+``` r
+db$query(
+  collection = "users",
+  sort_by = "age",
+  decreasing = TRUE,
+  limit = 2,
+  select = "name"
+)
+#> [[1]]
+#> [[1]]$name
+#> [1] "Antoine"
+#> 
+#> 
+#> [[2]]
+#> [[2]]$name
+#> [1] "Nabil"
+```
+
+### Updating and Deleting with a condition
+
+While `update` and `delete` match a single key/value pair,
+`update_where` and `delete_where` accept the same conditions as `query`:
+
+``` r
+db$update_where(collection = "users", condition = "age > 40", new_data = list(senior = TRUE))
+db$query(collection = "users", condition = "senior == TRUE", select = c("name", "age"))
+#> [[1]]
+#> [[1]]$name
+#> [1] "Antoine"
+#> 
+#> [[1]]$age
+#> [1] 52
+#> 
+#> 
+#> [[2]]
+#> [[2]]$name
+#> [1] "Nabil"
+#> 
+#> [[2]]$age
+#> [1] 41
+```
+
+``` r
+db$delete_where(collection = "users", condition = "age < 25")
+db$count("users")
+#> [1] 5
+```
+
+### Converting to a data.frame
+
+`to_data_frame` turns a collection into a `data.frame`, keys missing
+from a record are filled with `NA`:
+
+``` r
+db$to_data_frame("users")
+#>   id    name age senior
+#> 1  1     Ali  25     NA
+#> 2  2     Bob  25     NA
+#> 3  3   Alice  30     NA
+#> 4  1 Antoine  52   TRUE
+#> 5  3   Nabil  41   TRUE
+```
+
+### Distinct values
+
+``` r
+db$distinct_values(collection = "users", key = "name")
+#> [1] "Ali"     "Bob"     "Alice"   "Antoine" "Nabil"
+```
+
+### Renaming and removing keys
+
+``` r
+db$rename_key(collection = "users", key = "senior", new_key = "is_senior")
+db$list_keys("users")
+#> [1] "id"        "name"      "age"       "is_senior"
+
+db$remove_key(collection = "users", key = "is_senior")
+db$list_keys("users")
+#> [1] "id"   "name" "age"
+```
+
 ### Filter Data
 
 The `filter` method allows you to apply a predicate function (a function
@@ -674,6 +796,9 @@ db$search("users", "name", "alice", ignore.case = TRUE)
 #> [1] 30
 ```
 
+Use `fixed = TRUE` to match the term literally rather than as a regular
+expression.
+
 ### Listing the collections
 
 The `list_collections` method returns the names of the collections
@@ -681,7 +806,7 @@ within your DB:
 
 ``` r
 db$list_collections()
-#> [1] "users"
+#> [1] "users" "cars"
 ```
 
 ### Counting
@@ -691,7 +816,7 @@ has:
 
 ``` r
 db$count(collection = "users") 
-#> [1] 6
+#> [1] 5
 ```
 
 ### Check if exists
@@ -743,7 +868,7 @@ db$status()
 #> - database exists: TRUE
 #> - auto_commit: TRUE
 #> - verbose: FALSE
-#> - collections: users
+#> - collections: users, cars
 #> - schemas: No schema defined
 ```
 
@@ -806,24 +931,48 @@ db$get_data()
 #> 
 #> $users[[5]]
 #> $users[[5]]$id
-#> [1] 2
-#> 
-#> $users[[5]]$name
-#> [1] "Omar"
-#> 
-#> $users[[5]]$age
-#> [1] 23
-#> 
-#> 
-#> $users[[6]]
-#> $users[[6]]$id
 #> [1] 3
 #> 
-#> $users[[6]]$name
+#> $users[[5]]$name
 #> [1] "Nabil"
 #> 
-#> $users[[6]]$age
+#> $users[[5]]$age
 #> [1] 41
+#> 
+#> 
+#> 
+#> $cars
+#> $cars[[1]]
+#> $cars[[1]]$mpg
+#> [1] 21
+#> 
+#> $cars[[1]]$cyl
+#> [1] 6
+#> 
+#> $cars[[1]]$hp
+#> [1] 110
+#> 
+#> 
+#> $cars[[2]]
+#> $cars[[2]]$mpg
+#> [1] 21
+#> 
+#> $cars[[2]]$cyl
+#> [1] 6
+#> 
+#> $cars[[2]]$hp
+#> [1] 110
+#> 
+#> 
+#> $cars[[3]]
+#> $cars[[3]]$mpg
+#> [1] 22.8
+#> 
+#> $cars[[3]]$cyl
+#> [1] 4
+#> 
+#> $cars[[3]]$hp
+#> [1] 93
 #> 
 #> 
 #> 
@@ -904,24 +1053,48 @@ db$get_data()
 #> 
 #> $users[[5]]
 #> $users[[5]]$id
-#> [1] 2
-#> 
-#> $users[[5]]$name
-#> [1] "Omar"
-#> 
-#> $users[[5]]$age
-#> [1] 23
-#> 
-#> 
-#> $users[[6]]
-#> $users[[6]]$id
 #> [1] 3
 #> 
-#> $users[[6]]$name
+#> $users[[5]]$name
 #> [1] "Nabil"
 #> 
-#> $users[[6]]$age
+#> $users[[5]]$age
 #> [1] 41
+#> 
+#> 
+#> 
+#> $cars
+#> $cars[[1]]
+#> $cars[[1]]$mpg
+#> [1] 21
+#> 
+#> $cars[[1]]$cyl
+#> [1] 6
+#> 
+#> $cars[[1]]$hp
+#> [1] 110
+#> 
+#> 
+#> $cars[[2]]
+#> $cars[[2]]$mpg
+#> [1] 21
+#> 
+#> $cars[[2]]$cyl
+#> [1] 6
+#> 
+#> $cars[[2]]$hp
+#> [1] 110
+#> 
+#> 
+#> $cars[[3]]
+#> $cars[[3]]$mpg
+#> [1] 22.8
+#> 
+#> $cars[[3]]$cyl
+#> [1] 4
+#> 
+#> $cars[[3]]$hp
+#> [1] 93
 #> 
 #> 
 #> 
@@ -981,24 +1154,48 @@ db$get_data()
 #> 
 #> $users[[5]]
 #> $users[[5]]$id
-#> [1] 2
-#> 
-#> $users[[5]]$name
-#> [1] "Omar"
-#> 
-#> $users[[5]]$age
-#> [1] 23
-#> 
-#> 
-#> $users[[6]]
-#> $users[[6]]$id
 #> [1] 3
 #> 
-#> $users[[6]]$name
+#> $users[[5]]$name
 #> [1] "Nabil"
 #> 
-#> $users[[6]]$age
+#> $users[[5]]$age
 #> [1] 41
+#> 
+#> 
+#> 
+#> $cars
+#> $cars[[1]]
+#> $cars[[1]]$mpg
+#> [1] 21
+#> 
+#> $cars[[1]]$cyl
+#> [1] 6
+#> 
+#> $cars[[1]]$hp
+#> [1] 110
+#> 
+#> 
+#> $cars[[2]]
+#> $cars[[2]]$mpg
+#> [1] 21
+#> 
+#> $cars[[2]]$cyl
+#> [1] 6
+#> 
+#> $cars[[2]]$hp
+#> [1] 110
+#> 
+#> 
+#> $cars[[3]]
+#> $cars[[3]]$mpg
+#> [1] 22.8
+#> 
+#> $cars[[3]]$cyl
+#> [1] 4
+#> 
+#> $cars[[3]]$hp
+#> [1] 93
 ```
 
 Finally, `drop_all` will drop all the `collections` within your `DB`:
@@ -1040,7 +1237,7 @@ db$update(
   value = 1, 
   new_data = list(age = 40)
 )  
-#> Error in `private$.find_index_by_key()` at rlowdb/R/main.R:207:7:
+#> Error in `private$.check_collection()`:
 #> ! Error: Collection 'nonexistant' does not exist.
 ```
 
