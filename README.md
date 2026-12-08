@@ -366,7 +366,7 @@ db$get_data()
 
 The `upsert` methods allows you to update a record if it exists,
 otherwise, it will be inserted. Note that the collection and the key
-need to exist:
+need to exist (the key is not required if the collection is empty):
 
 ``` r
 db$upsert(

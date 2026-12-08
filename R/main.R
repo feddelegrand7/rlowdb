@@ -16,7 +16,9 @@ rlowdb <- R6::R6Class(
   public = list(
     #' @description Initialize the database, loading data from a JSON file.
     #' If the file does not exist, an empty database is created.
-    #' @param file_path The path to the JSON file that stores the database.
+    #' @param file_path The path to the JSON file that stores the database. A
+    #' relative path is resolved once, when the object is created: changing the
+    #' working directory afterwards has no effect on the database's location.
     #' @param default_values A list of named list with the format:
     #' list(collection_name = list(key_name_1 = value, key_name_2 = value, ..., key_name_n = value))
     #' containing the default values that will be inserted each time the `insert` method is called.
@@ -54,6 +56,7 @@ rlowdb <- R6::R6Class(
       }
 
       private$.file_path <- file_path
+      private$.resolved_path <- private$.resolve_path(file_path)
       private$.auto_commit <- auto_commit
       private$.verbose <- verbose
       private$.default_values <- default_values
@@ -61,9 +64,13 @@ rlowdb <- R6::R6Class(
       private$.read_data()
     },
 
-    #' @description Update the DB with the operated changes.
+    #' @description Update the DB with the operated changes. When called within
+    #' a `transaction()`, the write is deferred until the transaction succeeds.
+    #' @return The rlowdb object, invisibly.
     commit = function() {
       private$.write_data()
+
+      invisible(self)
     },
 
     #' @description Retrieve all stored data.
@@ -154,21 +161,32 @@ rlowdb <- R6::R6Class(
     #' @description Find records in a collection that match a given key-value pair.
     #' @param collection The collection name (a string).
     #' @param key The field name to search for.
-    #' @param value The value to match.
+    #' @param value The value to match. If several values are supplied, records
+    #'   matching any of them are returned, in the order of the collection.
     #' @return A list of matching records. Returns an empty list if no match is found.
     #' @examples
     #' db <- rlowdb$new("database.json")
     #' db$insert("users", list(id = 1, name = "Alice"))
+    #' db$insert("users", list(id = 2, name = "Bob"))
     #' db$find("users", "id", 1)
+    #' db$find("users", "id", c(1, 2))
     #' unlink("database.json")
     #'
     find = function(collection, key, value) {
-      index <- private$.find_index_by_key(collection, key, value)
+      private$.check_collection(collection)
+      private$.check_key(collection, key)
+
+      index <- unlist(lapply(value, function(single_value) {
+        private$.find_index_by_key(collection, key, single_value)
+      }))
+
       if (length(index) > 0) {
-        return(private$.data[[collection]][index])
+        return(private$.data[[collection]][sort(unique(index))])
       } else {
+        # let cli interpolate the values: pasting them into the message first
+        # would make cli evaluate any '{...}' they contain as R code
         cli::cli_alert_warning(
-          sprintf("No record found in '%s' where '%s' = '%s'.", collection, key, value)
+          "No record found in '{collection}' where '{key}' = '{value}'."
         )
         return(list())
       }
@@ -178,7 +196,9 @@ rlowdb <- R6::R6Class(
     #' @param collection The collection name.
     #' @param key The field name to search for.
     #' @param value The value to match.
-    #' @param new_data A named list containing the updated data.
+    #' @param new_data A named list containing the updated data. Nested named
+    #'   lists are merged recursively, any other value (including unnamed lists)
+    #'   replaces the existing one. Setting a key to `NULL` removes it.
     #' @examples
     #' db <- rlowdb$new("database.json")
     #' db$insert("users", list(id = 1, name = "Alice"))
@@ -210,7 +230,7 @@ rlowdb <- R6::R6Class(
 
     #' @description If a record exists, update it; otherwise, insert a new record.
     #' Note that in order to use the method, the 'collection' has to
-    #' exist
+    #' exist and, unless the collection is empty, so does the 'key'.
     #' @param collection The collection name.
     #' @param key The field name to search for.
     #' @param value The value to match.
@@ -225,10 +245,16 @@ rlowdb <- R6::R6Class(
 
       private$.check_named_list(new_data, "new_data")
 
-      if (self$exists_value(collection, key, value)) {
+      private$.check_collection(collection)
+
+      # no key can exist in an empty collection, so there's nothing to look up
+      is_empty <- length(private$.data[[collection]]) == 0
+
+      if (!is_empty && self$exists_value(collection, key, value)) {
         self$update(collection, key, value, new_data)
       } else {
-        record <- c(stats::setNames(list(value), key), new_data)
+        # 'new_data' may contain 'key' too: merge to avoid duplicating it
+        record <- private$.merge_lists(stats::setNames(list(value), key), new_data)
         self$insert(collection, record)
       }
 
@@ -373,8 +399,8 @@ rlowdb <- R6::R6Class(
     #'   - Example: `"views > 200 & id > 2"`.
     #'   - If `NULL` or an empty string (`""`), returns all records.
     #'   - Variables that are not fields of the record are looked up in `env`.
-    #'   - A key that exists in the collection but is missing from a record is
-    #'     treated as `NA` for that record (so `"age > 30"` skips records without
+    #'   - A key that exists in the collection but is missing from a record (or
+    #'     is `null` in the JSON file) is treated as `NA` for that record (so `"age > 30"` skips records without
     #'     an `age`, and `"is.na(age)"` selects them).
     #' @param select An optional character vector of keys to keep in each returned record.
     #' @param sort_by An optional character vector of keys to sort the result by.
@@ -679,8 +705,10 @@ rlowdb <- R6::R6Class(
     #' This method executes a sequence of operations as a transaction.
     #' If any operation fails, it rolls back all changes to maintain data integrity.
     #' While the transaction runs, nothing is written to the JSON file: if
-    #' `auto_commit` is `TRUE`, the file is written once, after every operation
-    #' succeeded. A failed transaction therefore leaves the file untouched.
+    #' `auto_commit` is `TRUE` (or if `commit()` is called within the
+    #' transaction), the file is written once, after every operation succeeded.
+    #' A failed or interrupted transaction therefore leaves the file untouched.
+    #' Schemas and default values are rolled back along with the records.
     #' @param transaction_fn A function that performs operations on `self`. It should not return a value.
     #' @examples
     #' db <- rlowdb$new("database.json")
@@ -699,27 +727,50 @@ rlowdb <- R6::R6Class(
       if (!is.function(transaction_fn)) {
         rlang::abort("Error: 'transaction_fn' must be a function.")
       }
-      original_data <- private$.data
-      original_auto_commit <- private$.auto_commit
+
+      original <- list(
+        data = private$.data,
+        schemas = private$.schemas,
+        default_values = private$.default_values,
+        pending_write = private$.pending_write
+      )
+      # TRUE when this transaction is nested within another one
+      nested <- private$.in_transaction
+      succeeded <- FALSE
+
+      # on.exit() rather than an error handler, so that interrupts roll back too
+      on.exit({
+        private$.in_transaction <- nested
+        if (!succeeded) {
+          private$.data <- original$data
+          private$.schemas <- original$schemas
+          private$.default_values <- original$default_values
+          private$.pending_write <- original$pending_write
+        }
+      }, add = TRUE)
 
       # defer every write until the whole transaction succeeded
-      private$.auto_commit <- FALSE
-      on.exit(private$.auto_commit <- original_auto_commit, add = TRUE)
+      private$.in_transaction <- TRUE
 
       tryCatch(
         transaction_fn(),
         error = function(e) {
-          private$.data <- original_data
           rlang::abort(sprintf("Transaction failed: %s", conditionMessage(e)))
         }
       )
 
-      if (private$.verbose) {
-        cli::cli_alert_success("Transaction successfully operated")
+      private$.in_transaction <- nested
+
+      # a nested transaction leaves the write to the outermost one
+      if (!nested && private$.pending_write) {
+        private$.write_data()
+        private$.pending_write <- FALSE
       }
 
-      if (original_auto_commit) {
-        private$.write_data()
+      succeeded <- TRUE
+
+      if (private$.verbose) {
+        cli::cli_alert_success("Transaction successfully operated")
       }
 
       invisible(self)
@@ -735,11 +786,7 @@ rlowdb <- R6::R6Class(
         rlang::abort("Error: Backup file does not exist.")
       }
 
-      private$.data <- yyjsonr::read_json_file(
-        backup_path,
-        opts = list(obj_of_arrs_to_df = FALSE, arr_of_objs_to_df = FALSE, df_missing_list_elem = FALSE)
-      )
-
+      private$.data <- private$.read_json(backup_path)
 
       if (private$.verbose) {
         cli::cli_alert_success("Backup successfully restored from {backup_path}")
@@ -758,11 +805,7 @@ rlowdb <- R6::R6Class(
 
     backup = function(backup_path) {
 
-      yyjsonr::write_json_file(
-        private$.data,
-        backup_path,
-        list(pretty = private$.pretty, auto_unbox = TRUE)
-      )
+      private$.write_json(backup_path)
 
       if (private$.verbose) {
         cli::cli_alert_success("Backup successfully created at {backup_path}")
@@ -901,7 +944,7 @@ rlowdb <- R6::R6Class(
 
       db_exists <- FALSE
 
-      if (file.exists(private$.file_path)) {
+      if (file.exists(private$.resolved_path)) {
         db_exists <- TRUE
       }
 
@@ -930,21 +973,30 @@ rlowdb <- R6::R6Class(
     #' by each insertion/update/delete. If FALSE, you'll need to
     #' use the commit method whenever you want to commit your changes
     #' to the JSON DB.
+    #' @return The rlowdb object, invisibly.
 
     set_auto_commit = function(auto_commit) {
+      private$.check_flag(auto_commit, "auto_commit")
       private$.auto_commit <- auto_commit
+
+      invisible(self)
     },
     #' @description
     #' Set the verbose value.
     #' @param verbose If TRUE, informative messages will be printed
     #' to the console.
+    #' @return The rlowdb object, invisibly.
     set_verbose = function(verbose) {
-      private$.verbose = verbose
+      private$.check_flag(verbose, "verbose")
+      private$.verbose <- verbose
+
+      invisible(self)
     },
 
     #' @description
     #' Allows you to rename an existing collection in the database.
     #' It checks if the specified collection exists before attempting to rename it.
+    #' The collection's schema and default values (if any) follow the new name.
     #' @param collection_name A character string representing the current name of the collection to be renamed.
     #' @param new_collection_name A character string representing the new name for the collection.
     #'
@@ -971,6 +1023,15 @@ rlowdb <- R6::R6Class(
 
       private$.data[[new_collection_name]] <- private$.data[[collection_name]]
       private$.data[[collection_name]] <- NULL
+
+      if (!is.null(private$.schemas[[collection_name]])) {
+        private$.schemas[[new_collection_name]] <- private$.schemas[[collection_name]]
+        private$.schemas[[collection_name]] <- NULL
+      }
+      if (!is.null(private$.default_values[[collection_name]])) {
+        private$.default_values[[new_collection_name]] <- private$.default_values[[collection_name]]
+        private$.default_values[[collection_name]] <- NULL
+      }
 
       if (private$.verbose) {
         cli::cli_alert_success("collection '{collection_name}' successfully renamed to '{new_collection_name}'")
@@ -1017,7 +1078,8 @@ rlowdb <- R6::R6Class(
     #' @param key The key name
     #' @return A table (a frequency count) of the values associated with the specified key,
     #'   showing the number of occurrences of each unique value. If the key does not exist,
-    #'   an error is thrown.
+    #'   an error is thrown. An error is also thrown if some values are not scalar
+    #'   (vectors or nested lists), as they can't be tabulated.
     #'
     #' @examples
     #' db <- rlowdb$new("database.json")
@@ -1040,11 +1102,17 @@ rlowdb <- R6::R6Class(
       }
 
       count <- sapply(private$.data[[collection]], function(x) {
-        if (is.null(x[[key]]) || is.na(x[[key]])) {
+        value <- x[[key]]
+        if (is.null(value)) {
           return(NA)
-        } else {
-          return(x[[key]])
         }
+        if (!is.atomic(value) || length(value) != 1) {
+          rlang::abort(sprintf(
+            "Error: Key '%s' of the collection '%s' holds non scalar values, which can't be counted.",
+            key, collection
+          ))
+        }
+        value
       })
 
       table(count, useNA = "ifany")
@@ -1057,6 +1125,8 @@ rlowdb <- R6::R6Class(
     #' Ensures that all records in a collection have specific default values
     #' for certain keys. If a key is missing, the default value is added.
     #' Optionally, existing values can be replaced with defaults.
+    #' If a schema is defined for the collection, every resulting record is
+    #' validated before any change is applied (all-or-nothing).
     #'
     #' @param collection The collection name.
     #' @param defaults A named list of default values to add.
@@ -1088,13 +1158,19 @@ rlowdb <- R6::R6Class(
         rlang::abort("Error: 'defaults' must be a named list.")
       }
 
-      private$.data[[collection]] <- purrr::map(private$.data[[collection]], function(record) {
+      updated <- lapply(private$.data[[collection]], function(record) {
         if (replace_existing) {
-          modifyList(record, defaults)
+          private$.merge_lists(record, defaults)
         } else {
-          purrr::list_modify(defaults, !!!record)
+          private$.merge_lists(defaults, record, keep_null = TRUE)
         }
       })
+
+      for (record in updated) {
+        private$.validate_record(collection, record)
+      }
+
+      private$.data[[collection]] <- updated
 
       if (private$.verbose) {
         mode <- if (replace_existing) "overwritten" else "added (without overwriting)"
@@ -1160,8 +1236,9 @@ rlowdb <- R6::R6Class(
     #' @param collection The name of the collection to sample from
     #' @param n Number of records to sample. If n > collection size, returns all records with a warning.
     #' @param replace Should sampling be with replacement? Default FALSE
-    #' @param seed Optional random seed for reproducible sampling
-    #' @return A list of sampled records
+    #' @param seed Optional random seed for reproducible sampling. The state of
+    #'   the session's random number generator is restored afterwards.
+    #' @return A list of sampled records (empty if the collection is empty)
     #'
     #' @examples
     #' db <- rlowdb$new("database.json")
@@ -1185,7 +1262,7 @@ rlowdb <- R6::R6Class(
         rlang::abort(sprintf("Error: Collection '%s' does not exist.", collection))
       }
 
-      if (!is.numeric(n) || n < 1) {
+      if (!is.numeric(n) || length(n) != 1 || !is.finite(n) || n < 1 || n != round(n)) {
         rlang::abort("Error: 'n' must be a positive integer.")
       }
 
@@ -1193,13 +1270,25 @@ rlowdb <- R6::R6Class(
 
       if (n > collection_size && !replace) {
         warning(sprintf(
-          "Requested sample size (%d) is larger than collection size (%d) with replace = FALSE. Returning all records.",
+          "Requested sample size (%.0f) is larger than collection size (%d) with replace = FALSE. Returning all records.",
           n, collection_size
         ))
         n <- collection_size
       }
 
+      if (collection_size == 0) {
+        return(list())
+      }
+
       if (!is.null(seed)) {
+        old_seed <- get0(".Random.seed", envir = globalenv(), inherits = FALSE)
+        on.exit({
+          if (is.null(old_seed)) {
+            rm(".Random.seed", envir = globalenv())
+          } else {
+            assign(".Random.seed", old_seed, envir = globalenv())
+          }
+        }, add = TRUE)
         set.seed(seed)
       }
 
@@ -1227,9 +1316,11 @@ rlowdb <- R6::R6Class(
     #' @param schema A named list where:
     #'   - Names are field names
     #'   - Values can be:
-    #'     * A type string ("character", "numeric", etc.)
+    #'     * A type string ("character", "numeric", etc.). "numeric" accepts
+    #'       both integers and doubles.
     #'     * A function that returns TRUE/FALSE
-    #'     * A vector of allowed values
+    #'     * A vector of allowed values (a single string is always
+    #'       interpreted as a type)
     #'     * NULL to make the field optional
     #'
     #' @examples
@@ -1305,7 +1396,7 @@ rlowdb <- R6::R6Class(
         return(data.frame())
       }
 
-      json <- yyjsonr::write_json_str(records, opts = list(auto_unbox = TRUE))
+      json <- yyjsonr::write_json_str(private$.null_to_na(records), opts = list(auto_unbox = TRUE))
 
       yyjsonr::read_json_str(json, opts = list(arr_of_objs_to_df = TRUE))
     },
@@ -1452,13 +1543,16 @@ rlowdb <- R6::R6Class(
   ),
 
   private = list(
-    .file_path = NULL,
+    .file_path = NULL, # as supplied by the user, for display
+    .resolved_path = NULL, # absolute, used to read and write
     .auto_commit = NULL,
     .verbose = NULL,
     .pretty = FALSE,
     .schemas = NULL,
     .default_values = NULL,
     .data = NULL,
+    .in_transaction = FALSE,
+    .pending_write = FALSE,
     .validate_record = function(collection, record) {
 
       if (is.null(private$.schemas) || is.null(private$.schemas[[collection]])) {
@@ -1481,11 +1575,17 @@ rlowdb <- R6::R6Class(
         }
 
         if (is.character(rule) && length(rule) == 1) {
-          expected_type <- rule
-          if (!class(value)[1] %in% expected_type) {
+          # single element JSON arrays are read as I(value)
+          actual_type <- setdiff(class(value), "AsIs")[1]
+          if (is.na(actual_type)) actual_type <- class(unclass(value))[1]
+
+          valid_type <- actual_type == rule ||
+            (rule == "numeric" && actual_type == "integer")
+
+          if (!valid_type) {
             errors <- append(errors, sprintf(
               "Key '%s' must be type '%s' (got '%s')",
-              field, expected_type, class(value)[1]
+              field, rule, actual_type
             ))
           }
         }
@@ -1498,8 +1598,8 @@ rlowdb <- R6::R6Class(
           }
         }
 
-        else if (is.vector(rule) && length(rule) > 1) {
-          if (!value %in% rule) {
+        else if (is.vector(rule) && length(rule) > 0) {
+          if (length(value) == 0 || !all(value %in% rule)) {
             errors <- append(errors, sprintf(
               "Key '%s' must be one of: %s",
               field, paste(rule, collapse = ", ")
@@ -1520,13 +1620,156 @@ rlowdb <- R6::R6Class(
       TRUE
     },
 
-    .read_data = function() {
-      if (file.exists(private$.file_path)) {
+    .resolve_path = function(path) {
+      path <- path.expand(path)
 
-        private$.data <- yyjsonr::read_json_file(
-          private$.file_path,
-          opts = list(obj_of_arrs_to_df = FALSE, arr_of_objs_to_df = FALSE, df_missing_list_elem = FALSE)
+      if (dir.exists(dirname(path))) {
+        return(file.path(normalizePath(dirname(path), winslash = "/"), basename(path)))
+      }
+
+      # normalizePath() leaves the path of a missing directory relative
+      is_absolute <- grepl("^(/|\\\\|[A-Za-z]:)", path)
+      if (is_absolute) path else file.path(getwd(), path)
+    },
+
+    .read_json = function(path) {
+      read <- function(int64) {
+        yyjsonr::read_json_file(
+          path,
+          opts = list(
+            obj_of_arrs_to_df = FALSE,
+            arr_of_objs_to_df = FALSE,
+            df_missing_list_elem = FALSE,
+            # mark ["a"] with I() so that it isn't written back as "a"
+            length1_array_asis = TRUE,
+            int64 = int64
+          )
         )
+      }
+
+      data <- private$.resolve_int64(read("double"), read("string"))
+
+      if (!is.list(data) || (length(data) > 0 && is.null(names(data)))) {
+        rlang::abort(sprintf(
+          "Error: '%s' is not a valid database, the top level must be a JSON object of collections.",
+          path
+        ))
+      }
+
+      data
+    },
+
+    # integers that don't fit in an R integer are read as doubles, unless they are
+    # too large to be represented exactly (2^53 and above): those are kept as
+    # strings. The arguments are the same JSON, read both ways.
+    .resolve_int64 = function(as_double, as_string) {
+      if (identical(as_double, as_string)) {
+        return(as_double)
+      }
+
+      if (is.list(as_double) && is.list(as_string) &&
+          length(as_double) == length(as_string)) {
+        as_double[] <- Map(function(x, y) {
+          private$.resolve_int64(x, y)
+        }, unname(as_double), unname(as_string))
+        return(as_double)
+      }
+
+      is_exact <- function(x) {
+        if (is.list(x)) {
+          return(all(vapply(x, is_exact, logical(1))))
+        }
+        !is.numeric(x) || all(abs(x) < 2^53, na.rm = TRUE)
+      }
+
+      if (is_exact(as_double)) as_double else as_string
+    },
+
+    # write to a temporary file, then move it over the target, so that a crash or
+    # a full disk can't leave a truncated database behind
+    .write_json = function(path) {
+      data <- private$.null_to_na(private$.data)
+
+      write <- function(to) {
+        yyjsonr::write_json_file(data, to, list(pretty = private$.pretty, auto_unbox = TRUE))
+      }
+
+      exists <- file.exists(path)
+      # replace the file a symbolic link points to, not the link itself
+      target <- if (exists) normalizePath(path) else path
+
+      # write directly when the file can't be replaced safely: directory missing
+      # or not writable, read-only file (must fail), or dangling symbolic link
+      can_replace <- file.access(dirname(target), 2) == 0 &&
+        (!exists || file.access(target, 2) == 0) &&
+        (exists || Sys.readlink(path) %in% "")
+
+      if (!can_replace) {
+        write(path)
+        return(invisible(NULL))
+      }
+
+      tmp <- tempfile(paste0(".", basename(target), "-"), tmpdir = dirname(target))
+      on.exit(unlink(tmp), add = TRUE)
+
+      write(tmp)
+
+      if (exists) {
+        Sys.chmod(tmp, file.mode(target), use_umask = FALSE)
+      }
+
+      # the move can fail on Windows if another process holds the file open
+      if (!suppressWarnings(file.rename(tmp, target))) {
+        write(path)
+      }
+
+      invisible(NULL)
+    },
+
+    # yyjsonr reads null as NULL but writes NULL as []. NA is written as null.
+    .null_to_na = function(x) {
+      if (!private$.has_null(x)) {
+        return(x)
+      }
+
+      replace_null <- function(x) {
+        if (is.null(x)) {
+          return(NA)
+        }
+        # leave list-based classes (data.frame, POSIXlt...) alone
+        if (is.list(x) && length(x) > 0 && (!is.object(x) || inherits(x, "AsIs"))) {
+          x[] <- lapply(x, replace_null)
+        }
+        x
+      }
+
+      replace_null(x)
+    },
+
+    # whether a nested list contains a NULL at any depth. Called before each
+    # write, hence the level by level (vectorised) traversal: it is much cheaper
+    # than visiting every value with a recursive function.
+    .has_null = function(x) {
+      while (length(x) > 0) {
+        if (any(vapply(x[lengths(x) == 0], is.null, logical(1)))) {
+          return(TRUE)
+        }
+        x <- x[vapply(x, is.list, logical(1))]
+        # skip list-based classes, like replace_null() does in .null_to_na()
+        is_classed <- vapply(x, is.object, logical(1))
+        if (any(is_classed)) {
+          is_classed[is_classed] <- !vapply(x[is_classed], inherits, logical(1), "AsIs")
+          x <- x[!is_classed]
+        }
+        x <- unlist(x, recursive = FALSE, use.names = FALSE)
+      }
+      FALSE
+    },
+
+    .read_data = function() {
+      if (file.exists(private$.resolved_path)) {
+
+        private$.data <- private$.read_json(private$.resolved_path)
 
         if (private$.verbose) {
           cli::cli_alert_info(
@@ -1547,13 +1790,14 @@ rlowdb <- R6::R6Class(
 
     .write_data = function() {
 
-      yyjsonr::write_json_file(
-        private$.data,
-        private$.file_path,
-        list(pretty = private$.pretty, auto_unbox = TRUE)
-      )
+      if (private$.in_transaction) {
+        private$.pending_write <- TRUE
+        return(invisible(NULL))
+      }
 
-     if (private$.verbose) {
+      private$.write_json(private$.resolved_path)
+
+      if (private$.verbose) {
         cli::cli_alert_success("{basename(private$.file_path)} successfully updated")
       }
     },
@@ -1588,6 +1832,37 @@ rlowdb <- R6::R6Class(
       }
     },
 
+    .check_flag = function(x, arg) {
+      if (!isTRUE(x) && !isFALSE(x)) {
+        rlang::abort(sprintf("Error: '%s' must be TRUE or FALSE.", arg))
+      }
+    },
+
+    # merge 'new' into 'old'. Only named lists (JSON objects) are merged
+    # recursively: anything else, unnamed lists (JSON arrays) included, is
+    # replaced as a whole. utils::modifyList() silently ignores unnamed lists and
+    # purrr::list_modify() merges them by position.
+    # A NULL in 'new' removes the key, unless keep_null = TRUE.
+    .merge_lists = function(old, new, keep_null = FALSE) {
+      is_object <- function(x) {
+        is.list(x) && !is.object(x) && length(x) > 0 && !is.null(names(x))
+      }
+
+      for (key in names(new)) {
+        value <- new[[key]]
+        if (is_object(old[[key]]) && is_object(value)) {
+          value <- private$.merge_lists(old[[key]], value, keep_null)
+        }
+        if (is.null(value) && !keep_null) {
+          old[[key]] <- NULL
+        } else {
+          old[key] <- list(value)
+        }
+      }
+
+      old
+    },
+
     .maybe_commit = function() {
       if (private$.auto_commit) {
         private$.write_data()
@@ -1600,7 +1875,7 @@ rlowdb <- R6::R6Class(
       default_values <- private$.default_values[[collection]]
 
       if (!is.null(default_values)) {
-        record <- purrr::list_modify(default_values, !!!record)
+        record <- private$.merge_lists(default_values, record, keep_null = TRUE)
       }
 
       private$.validate_record(collection, record)
@@ -1612,7 +1887,7 @@ rlowdb <- R6::R6Class(
     # record is validated against the schema before anything is modified.
     .update_indices = function(collection, index, new_data) {
       updated <- lapply(private$.data[[collection]][index], function(record) {
-        utils::modifyList(record, new_data)
+        private$.merge_lists(record, new_data)
       })
 
       for (record in updated) {
@@ -1659,13 +1934,14 @@ rlowdb <- R6::R6Class(
 
       expr <- tryCatch(rlang::parse_expr(condition), error = eval_error)
 
-      # keys present somewhere in the collection but missing from a given
-      # record are exposed as NA, so ragged records simply don't match
+      # keys present somewhere in the collection but missing from (or null in)
+      # a given record are exposed as NA, so ragged records simply don't match
       collection_keys <- unique(unlist(lapply(records, names)))
 
       matches <- vapply(records, function(record) {
         missing_keys <- setdiff(collection_keys, names(record))
-        record[missing_keys] <- NA
+        null_keys <- names(record)[vapply(record, is.null, logical(1))]
+        record[c(missing_keys, null_keys)] <- NA
         result <- tryCatch(
           rlang::eval_tidy(expr, data = record, env = env),
           error = eval_error

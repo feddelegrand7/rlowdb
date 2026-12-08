@@ -57,7 +57,9 @@ unlink("database.json")
 
 db <- rlowdb$new("database.json")
 db$insert("users", list(id = 1, name = "Alice"))
+db$insert("users", list(id = 2, name = "Bob"))
 db$find("users", "id", 1)
+db$find("users", "id", c(1, 2))
 unlink("database.json")
 
 
@@ -515,7 +517,9 @@ If the file does not exist, an empty database is created.
 \subsection{Arguments}{
 \if{html}{\out{<div class="arguments">}}
 \describe{
-\item{\code{file_path}}{The path to the JSON file that stores the database.}
+\item{\code{file_path}}{The path to the JSON file that stores the database. A
+relative path is resolved once, when the object is created: changing the
+working directory afterwards has no effect on the database's location.}
 
 \item{\code{default_values}}{A list of named list with the format:
 list(collection_name = list(key_name_1 = value, key_name_2 = value, ..., key_name_n = value))
@@ -541,11 +545,15 @@ human readable format. Defaults to FALSE.}
 \if{html}{\out{<a id="method-rlowdb-commit"></a>}}
 \if{latex}{\out{\hypertarget{method-rlowdb-commit}{}}}
 \subsection{Method \code{commit()}}{
-Update the DB with the operated changes.
+Update the DB with the operated changes. When called within
+a `transaction()`, the write is deferred until the transaction succeeds.
 \subsection{Usage}{
 \if{html}{\out{<div class="r">}}\preformatted{rlowdb$commit()}\if{html}{\out{</div>}}
 }
 
+\subsection{Returns}{
+The rlowdb object, invisibly.
+}
 }
 \if{html}{\out{<hr>}}
 \if{html}{\out{<a id="method-rlowdb-get_data"></a>}}
@@ -685,7 +693,8 @@ Find records in a collection that match a given key-value pair.
 
 \item{\code{key}}{The field name to search for.}
 
-\item{\code{value}}{The value to match.}
+\item{\code{value}}{The value to match. If several values are supplied, records
+matching any of them are returned, in the order of the collection.}
 }
 \if{html}{\out{</div>}}
 }
@@ -696,7 +705,9 @@ A list of matching records. Returns an empty list if no match is found.
 \if{html}{\out{<div class="r example copy">}}
 \preformatted{db <- rlowdb$new("database.json")
 db$insert("users", list(id = 1, name = "Alice"))
+db$insert("users", list(id = 2, name = "Bob"))
 db$find("users", "id", 1)
+db$find("users", "id", c(1, 2))
 unlink("database.json")
 
 }
@@ -723,7 +734,9 @@ Update existing records in a collection.
 
 \item{\code{value}}{The value to match.}
 
-\item{\code{new_data}}{A named list containing the updated data.}
+\item{\code{new_data}}{A named list containing the updated data. Nested named
+lists are merged recursively, any other value (including unnamed lists)
+replaces the existing one. Setting a key to `NULL` removes it.}
 }
 \if{html}{\out{</div>}}
 }
@@ -746,7 +759,7 @@ unlink("database.json")
 \subsection{Method \code{upsert()}}{
 If a record exists, update it; otherwise, insert a new record.
 Note that in order to use the method, the 'collection' has to
-exist
+exist and, unless the collection is empty, so does the 'key'.
 \subsection{Usage}{
 \if{html}{\out{<div class="r">}}\preformatted{rlowdb$upsert(collection, key, value, new_data)}\if{html}{\out{</div>}}
 }
@@ -935,8 +948,8 @@ expressions using standard R operators (e.g., `>`, `<`, `==`, `&`, `|`).
 - Example: `"views > 200 & id > 2"`.
 - If `NULL` or an empty string (`""`), returns all records.
 - Variables that are not fields of the record are looked up in `env`.
-- A key that exists in the collection but is missing from a record is
-  treated as `NA` for that record (so `"age > 30"` skips records without
+- A key that exists in the collection but is missing from a record (or
+  is `null` in the JSON file) is treated as `NA` for that record (so `"age > 30"` skips records without
   an `age`, and `"is.na(age)"` selects them).}
 
 \item{\code{select}}{An optional character vector of keys to keep in each returned record.}
@@ -1277,8 +1290,10 @@ Perform a Transaction with Rollback on Failure
 This method executes a sequence of operations as a transaction.
 If any operation fails, it rolls back all changes to maintain data integrity.
 While the transaction runs, nothing is written to the JSON file: if
-`auto_commit` is `TRUE`, the file is written once, after every operation
-succeeded. A failed transaction therefore leaves the file untouched.
+`auto_commit` is `TRUE` (or if `commit()` is called within the
+transaction), the file is written once, after every operation succeeded.
+A failed or interrupted transaction therefore leaves the file untouched.
+Schemas and default values are rolled back along with the records.
 \subsection{Usage}{
 \if{html}{\out{<div class="r">}}\preformatted{rlowdb$transaction(transaction_fn)}\if{html}{\out{</div>}}
 }
@@ -1481,6 +1496,9 @@ to the JSON DB.}
 }
 \if{html}{\out{</div>}}
 }
+\subsection{Returns}{
+The rlowdb object, invisibly.
+}
 }
 \if{html}{\out{<hr>}}
 \if{html}{\out{<a id="method-rlowdb-set_verbose"></a>}}
@@ -1499,6 +1517,9 @@ to the console.}
 }
 \if{html}{\out{</div>}}
 }
+\subsection{Returns}{
+The rlowdb object, invisibly.
+}
 }
 \if{html}{\out{<hr>}}
 \if{html}{\out{<a id="method-rlowdb-rename_collection"></a>}}
@@ -1506,6 +1527,7 @@ to the console.}
 \subsection{Method \code{rename_collection()}}{
 Allows you to rename an existing collection in the database.
 It checks if the specified collection exists before attempting to rename it.
+The collection's schema and default values (if any) follow the new name.
 \subsection{Usage}{
 \if{html}{\out{<div class="r">}}\preformatted{rlowdb$rename_collection(collection_name, new_collection_name)}\if{html}{\out{</div>}}
 }
@@ -1595,7 +1617,8 @@ Count Occurrences of a Key's Values in a Collection
 \subsection{Returns}{
 A table (a frequency count) of the values associated with the specified key,
   showing the number of occurrences of each unique value. If the key does not exist,
-  an error is thrown.
+  an error is thrown. An error is also thrown if some values are not scalar
+  (vectors or nested lists), as they can't be tabulated.
 }
 \subsection{Examples}{
 \if{html}{\out{<div class="r example copy">}}
@@ -1623,6 +1646,8 @@ Add Default Values to Records in a Collection
 Ensures that all records in a collection have specific default values
 for certain keys. If a key is missing, the default value is added.
 Optionally, existing values can be replaced with defaults.
+If a schema is defined for the collection, every resulting record is
+validated before any change is applied (all-or-nothing).
 \subsection{Usage}{
 \if{html}{\out{<div class="r">}}\preformatted{rlowdb$insert_default_values(collection, defaults, replace_existing = FALSE)}\if{html}{\out{</div>}}
 }
@@ -1717,12 +1742,13 @@ Randomly sample records from a collection
 
 \item{\code{replace}}{Should sampling be with replacement? Default FALSE}
 
-\item{\code{seed}}{Optional random seed for reproducible sampling}
+\item{\code{seed}}{Optional random seed for reproducible sampling. The state of
+the session's random number generator is restored afterwards.}
 }
 \if{html}{\out{</div>}}
 }
 \subsection{Returns}{
-A list of sampled records
+A list of sampled records (empty if the collection is empty)
 }
 \subsection{Examples}{
 \if{html}{\out{<div class="r example copy">}}
@@ -1763,9 +1789,11 @@ Set schema for a collection to validate future inserts/updates
 \item{\code{schema}}{A named list where:
 - Names are field names
 - Values can be:
-  * A type string ("character", "numeric", etc.)
+  * A type string ("character", "numeric", etc.). "numeric" accepts
+    both integers and doubles.
   * A function that returns TRUE/FALSE
-  * A vector of allowed values
+  * A vector of allowed values (a single string is always
+    interpreted as a type)
   * NULL to make the field optional}
 }
 \if{html}{\out{</div>}}
